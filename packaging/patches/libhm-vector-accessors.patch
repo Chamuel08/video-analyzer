@@ -1,0 +1,61 @@
+diff --git a/source/App/libHMDecoder/libHMDecoder.cpp b/source/App/libHMDecoder/libHMDecoder.cpp
+index 8bae15c..38656c8 100644
+--- a/source/App/libHMDecoder/libHMDecoder.cpp
++++ b/source/App/libHMDecoder/libHMDecoder.cpp
+@@ -262,7 +262,11 @@ extern "C" {
+       return NULL;
+     if (d->pcListPic->size() == 0)
+       return NULL;
+-    if (d->pcListPic_readIdx < 0 || d->pcListPic_readIdx > d->pcListPic->size())
++    // Off-by-one fix: readIdx == size() must also bail out. Otherwise iterPic
++    // is advanced size() times, reaching end(), and the isField() call below
++    // dereferences the end iterator -> segfault. Upstream used '>' instead
++    // of '>='.
++    if (d->pcListPic_readIdx < 0 || (size_t)d->pcListPic_readIdx >= d->pcListPic->size())
+       return NULL;
+ 
+     // Get the pcListPic_readIdx-th picture from the list
+@@ -670,7 +674,24 @@ extern "C" {
+       addValuesForTURecursive(d, pcLCU, uiAbsPartIdx, uiDepth, 0, type);
+   }
+ 
+-  HM_DEC_API std::vector<libHMDec_BlockValue> *libHMDEC_get_internal_info(libHMDec_context *decCtx, libHMDec_picture *pic, libHMDec_info_type type)
++  HM_DEC_API int libHMDEC_get_internal_info_size(void *vec)
++{
++  if (vec == NULL) return 0;
++  return (int)((std::vector<libHMDec_BlockValue>*)vec)->size();
++}
++
++HM_DEC_API libHMDec_BlockValue libHMDEC_get_internal_info_item(void *vec, int index)
++{
++  libHMDec_BlockValue empty;
++  empty.x = empty.y = empty.w = empty.h = 0;
++  empty.value = empty.value2 = 0;
++  if (vec == NULL) return empty;
++  std::vector<libHMDec_BlockValue> *v = (std::vector<libHMDec_BlockValue>*)vec;
++  if (index < 0 || (size_t)index >= v->size()) return empty;
++  return (*v)[index];
++}
++
++HM_DEC_API std::vector<libHMDec_BlockValue> *libHMDEC_get_internal_info(libHMDec_context *decCtx, libHMDec_picture *pic, libHMDec_info_type type)
+   {
+     hmDecoderWrapper *d = (hmDecoderWrapper*)decCtx;
+     if (!d)
+diff --git a/source/App/libHMDecoder/libHMDecoder.h b/source/App/libHMDecoder/libHMDecoder.h
+index 9b0cadf..6967f16 100644
+--- a/source/App/libHMDecoder/libHMDecoder.h
++++ b/source/App/libHMDecoder/libHMDecoder.h
+@@ -288,6 +288,13 @@ typedef enum
+  * \param type The type of data that you would like to obtain
+  * \return A pointer to the vector of block data
+  */
++/* ctypes-friendly accessors for the vector returned by libHMDEC_get_internal_info.
++   The vector's memory layout is a libstdc++/libc++ implementation detail, so
++   language bindings cannot walk it safely. These two functions expose size and
++   element access through the C ABI. */
++HM_DEC_API int libHMDEC_get_internal_info_size(void *vec);
++HM_DEC_API libHMDec_BlockValue libHMDEC_get_internal_info_item(void *vec, int index);
++
+ HM_DEC_API std::vector<libHMDec_BlockValue> *libHMDEC_get_internal_info(libHMDec_context *decCtx, libHMDec_picture *pic, libHMDec_info_type type);
+ 
+ /** Clear the internal storage for the internal info (the pointer returned by libHMDEC_get_internal_info).

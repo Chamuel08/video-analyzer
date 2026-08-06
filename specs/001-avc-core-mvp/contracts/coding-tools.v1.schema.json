@@ -1,0 +1,152 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://github.com/wendong/video_analyzer/contracts/coding-tools.v1.schema.json",
+  "title": "编码工具清单 v1",
+  "description": "FR-014/015/016/017：H.264 编码工具识别结果。每项工具必须携带判定依据与来源标识（章程 I）。",
+  "type": "object",
+  "required": ["schema_version", "codec", "tools"],
+  "additionalProperties": false,
+  "properties": {
+    "schema_version": { "const": "1.0" },
+    "codec": { "enum": ["h264"] },
+    "tools": {
+      "type": "array",
+      "description": "工具清单。**允许为空数组** —— 轻量索引模式下 slice header 未完整解析，工具识别不可用，空数组是「如实报告拿不到」的正确表达（章程 I.1）。消费者应查 stream-analysis 的 capabilities.syntax.reason_zh 了解原因。",
+      "items": { "$ref": "#/$defs/CodingToolReport" }
+    }
+  },
+  "$defs": {
+    "SourceKind": {
+      "enum": [
+        "internal",
+        "ffmpeg_probe",
+        "ffmpeg_decode",
+        "vtm_trace",
+        "hm_stats",
+        "libaom_inspect",
+        "derived"
+      ]
+    },
+    "ToolState": {
+      "enum": ["enabled", "disabled", "varies", "not_applicable", "unknown"]
+    },
+    "ToolEvidence": {
+      "type": "object",
+      "description": "判定依据：某个语法元素在某个结构中的实际取值",
+      "required": ["element_name", "element_value", "structure"],
+      "additionalProperties": false,
+      "properties": {
+        "element_name": {
+          "type": "string",
+          "description": "标准原文元素名，如 entropy_coding_mode_flag"
+        },
+        "element_value": {
+          "type": ["integer", "string", "boolean", "array", "null"],
+          "description": "元素实际取值。null 表示该语法元素在码流中不存在（如 Main profile 的 PPS 无 transform_8x8_mode_flag），与「存在且为 0」是两件事（章程 I.1）"
+        },
+        "structure": {
+          "enum": ["sps", "pps", "slice_header", "sei", "vui", "derived"]
+        },
+        "ps_id": {
+          "type": ["integer", "null"],
+          "description": "所在参数集 id"
+        },
+        "ps_version": {
+          "type": ["integer", "null"],
+          "description": "参数集版本序号（同 id 重定义时区分）"
+        },
+        "bit_offset": {
+          "type": ["integer", "null"],
+          "minimum": 0,
+          "description": "元素在 ES 中的绝对比特偏移（章程 I.3）"
+        }
+      }
+    },
+    "ToolVariation": {
+      "type": "object",
+      "description": "state == varies 时，各不同取值的分布",
+      "required": ["value_display", "scope"],
+      "additionalProperties": false,
+      "properties": {
+        "value_display": { "type": "string" },
+        "scope": {
+          "type": "string",
+          "description": "该取值的生效范围描述，如 'PPS id=0 v1'"
+        },
+        "frame_count": {
+          "type": ["integer", "null"],
+          "minimum": 0,
+          "description": "受此取值影响的帧数"
+        },
+        "evidence": {
+          "type": "array",
+          "items": { "$ref": "#/$defs/ToolEvidence" }
+        }
+      }
+    },
+    "CodingToolReport": {
+      "type": "object",
+      "required": [
+        "tool_id",
+        "name_zh",
+        "name_std",
+        "category",
+        "state",
+        "value_display",
+        "evidence",
+        "source"
+      ],
+      "additionalProperties": false,
+      "properties": {
+        "tool_id": {
+          "type": "string",
+          "pattern": "^[a-z0-9_]+$",
+          "description": "稳定标识，如 entropy_coding"
+        },
+        "name_zh": { "type": "string", "minLength": 1 },
+        "name_std": {
+          "type": "string",
+          "description": "标准原文名称或语法元素名"
+        },
+        "category": {
+          "enum": [
+            "profile",
+            "entropy",
+            "transform",
+            "prediction",
+            "filter",
+            "reference",
+            "chroma"
+          ]
+        },
+        "state": { "$ref": "#/$defs/ToolState" },
+        "value_display": {
+          "type": "string",
+          "description": "面向用户的取值文本，如 CABAC"
+        },
+        "evidence": {
+          "type": "array",
+          "minItems": 1,
+          "description": "FR-015：至少一项判定依据",
+          "items": { "$ref": "#/$defs/ToolEvidence" }
+        },
+        "variations": {
+          "type": "array",
+          "description": "FR-016：state == varies 时必须非空",
+          "items": { "$ref": "#/$defs/ToolVariation" }
+        },
+        "source": { "$ref": "#/$defs/SourceKind" },
+        "notes_zh": { "type": ["string", "null"] }
+      },
+      "allOf": [
+        {
+          "if": { "properties": { "state": { "const": "varies" } }, "required": ["state"] },
+          "then": {
+            "properties": { "variations": { "minItems": 2 } },
+            "required": ["variations"]
+          }
+        }
+      ]
+    }
+  }
+}

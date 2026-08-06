@@ -1,0 +1,134 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://github.com/wendong/video_analyzer/contracts/block-info.v1.schema.json",
+  "title": "逐块信息 v1",
+  "description": "FR-026：单帧的逐宏块信息。不可得字段必须为 null，禁止填默认值（章程 I.1）。",
+  "type": "object",
+  "required": ["schema_version", "frame_number", "availability", "blocks"],
+  "additionalProperties": false,
+  "properties": {
+    "schema_version": { "const": "1.0" },
+    "frame_number": { "type": "integer", "minimum": 0 },
+    "poc": { "type": ["integer", "null"] },
+    "availability": { "$ref": "#/$defs/AvailabilityState" },
+    "unavailable_reason_zh": {
+      "type": ["string", "null"],
+      "description": "availability != available 时的中文说明（FR-031）"
+    },
+    "block_grid": {
+      "type": ["object", "null"],
+      "description": "宏块网格几何。H.264 帧编码为 16x16 对齐。",
+      "required": ["mb_width", "mb_height", "mb_size"],
+      "additionalProperties": false,
+      "properties": {
+        "mb_width": { "type": "integer", "minimum": 1 },
+        "mb_height": { "type": "integer", "minimum": 1 },
+        "mb_size": { "const": 16 }
+      }
+    },
+    "blocks": {
+      "type": "array",
+      "description": "availability != available 时必须为空数组",
+      "items": { "$ref": "#/$defs/BlockInfo" }
+    }
+  },
+  "$defs": {
+    "AvailabilityState": {
+      "enum": [
+        "available",
+        "unavailable_unsupported",
+        "unavailable_tool_missing",
+        "unavailable_decode_failed",
+        "unavailable_not_loaded"
+      ]
+    },
+    "SourceKind": {
+      "enum": [
+        "internal",
+        "ffmpeg_probe",
+        "ffmpeg_decode",
+        "vtm_trace",
+        "hm_stats",
+        "libaom_inspect",
+        "derived"
+      ]
+    },
+    "MbType": {
+      "enum": [
+        "intra_4x4",
+        "intra_8x8",
+        "intra_16x16",
+        "intra_pcm",
+        "inter_16x16",
+        "inter_16x8",
+        "inter_8x16",
+        "inter_8x8",
+        "inter_sub8x8",
+        "skip",
+        "direct",
+        "unknown"
+      ]
+    },
+    "MotionVector": {
+      "type": "object",
+      "description": "一个预测分区的运动矢量。mv_x/mv_y 为 1/4 像素单位整数（H.264）。",
+      "required": ["part_x", "part_y", "part_w", "part_h", "list_idx", "mv_x", "mv_y"],
+      "additionalProperties": false,
+      "properties": {
+        "part_x": { "type": "integer", "minimum": 0, "description": "分区左上角亮度像素 x" },
+        "part_y": { "type": "integer", "minimum": 0 },
+        "part_w": { "type": "integer", "minimum": 1 },
+        "part_h": { "type": "integer", "minimum": 1 },
+        "list_idx": {
+          "type": "integer",
+          "enum": [0, 1],
+          "description": "0 = List0（前向）, 1 = List1（后向）"
+        },
+        "ref_idx": {
+          "type": ["integer", "null"],
+          "description": "参考列表索引；不可得为 null"
+        },
+        "ref_poc": { "type": ["integer", "null"] },
+        "mv_x": { "type": "integer", "description": "1/4 像素单位；除以 4 得像素位移" },
+        "mv_y": { "type": "integer" }
+      }
+    },
+    "BlockInfo": {
+      "type": "object",
+      "required": ["x", "y", "width", "height", "source"],
+      "additionalProperties": false,
+      "properties": {
+        "x": { "type": "integer", "minimum": 0, "description": "亮度像素坐标" },
+        "y": { "type": "integer", "minimum": 0 },
+        "width": { "type": "integer", "minimum": 1 },
+        "height": { "type": "integer", "minimum": 1 },
+        "mb_addr": { "type": ["integer", "null"], "description": "宏块地址" },
+        "mb_type": { "$ref": "#/$defs/MbType" },
+        "mb_type_raw": {
+          "type": ["integer", "null"],
+          "description": "标准定义的原始 mb_type 值"
+        },
+        "qp": {
+          "type": ["integer", "null"],
+          "description": "块级 QP；仅 slice 级可得时必须为 null 并由 qp_granularity 标注"
+        },
+        "qp_granularity": {
+          "enum": ["block", "slice", "unavailable"],
+          "description": "章程 I：不得把 slice QP 伪装成块级 QP"
+        },
+        "cbp": { "type": ["integer", "null"] },
+        "intra_pred_mode": {
+          "type": ["integer", "null"],
+          "description": "帧内预测方向（Intra16x16 或代表性方向）"
+        },
+        "slice_index": { "type": ["integer", "null"] },
+        "is_skip": { "type": ["boolean", "null"] },
+        "motion_vectors": {
+          "type": "array",
+          "items": { "$ref": "#/$defs/MotionVector" }
+        },
+        "source": { "$ref": "#/$defs/SourceKind" }
+      }
+    }
+  }
+}

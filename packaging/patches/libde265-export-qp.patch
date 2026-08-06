@@ -1,0 +1,54 @@
+diff --git a/libde265/de265_internals.cc b/libde265/de265_internals.cc
+index f87172c..fe1e854 100644
+--- a/libde265/de265_internals.cc
++++ b/libde265/de265_internals.cc
+@@ -91,6 +91,11 @@ LIBDE265_API void de265_internals_get_CB_info(const struct de265_image *img, uin
+ 	img->internals_get_CB_info(idxArray);
+ }
+ 
++LIBDE265_API void de265_internals_get_QP_info(const struct de265_image *img, int8_t *qpArray)
++{
++	img->internals_get_QP_info(qpArray);
++}
++
+ LIBDE265_API void de265_internals_get_PB_Info_layout(const struct de265_image *img, int *widthInUnits, int *heightInUnits, int *log2UnitSize)
+ {
+ 	img->internals_get_PB_Info_layout(widthInUnits, heightInUnits, log2UnitSize);
+diff --git a/libde265/de265_internals.h b/libde265/de265_internals.h
+index 79f6a5a..b59b585 100644
+--- a/libde265/de265_internals.h
++++ b/libde265/de265_internals.h
+@@ -95,6 +95,11 @@ LIBDE265_API void de265_internals_get_CB_Info_Layout(const struct de265_image *i
+   */
+ LIBDE265_API void de265_internals_get_CB_info(const struct de265_image *img, uint16_t *idxArray);
+ 
++/* Get the QP (QP_Y) for each CB unit. The array must be big enough to hold
++   widthInUnits*heightInUnits values (use the CB info layout).
++   Unlike CB_info, every unit carries the real QP (set_QPY fills whole blocks). */
++LIBDE265_API void de265_internals_get_QP_info(const struct de265_image *img, int8_t *qpArray);
++
+ /// Get the pb info array layout
+ LIBDE265_API void de265_internals_get_PB_Info_layout(const struct de265_image *img, int *widthInUnits, int *heightInUnits, int *log2UnitSize);
+ 
+diff --git a/libde265/image.h b/libde265/image.h
+index 45a60ea..3e9bd5a 100644
+--- a/libde265/image.h
++++ b/libde265/image.h
+@@ -1066,6 +1066,17 @@ public:
+ 	  }
+   }
+ 
++  // Export per-CB QP_Y. Unlike log2CbSize (which is only set in the top-left
++  // corner of each CB), set_QPY() fills the whole block via SET_CB_BLK,
++  // so every unit carries the real QP value.
++  void internals_get_QP_info(int8_t *qpArray) const
++  {
++	  for (int i = 0; i < cb_info.size(); i++)
++	  {
++		  qpArray[i] = cb_info[i].QP_Y;
++	  }
++  }
++
+   void internals_get_PB_Info_layout(int *widthInUnits, int *heightInUnits, int *log2UnitSize) const
+   {
+ 	*widthInUnits = pb_info.width_in_units;

@@ -1,0 +1,352 @@
+"""外部工具探测与能力登记（章程 IV.2 / IV.3）。
+
+设计要点：
+
+* **探测不抛异常**。工具缺失、版本不符、执行失败都转成 ``CapabilityStatus``，
+  由调用方决定如何降级。这是「缺 FFmpeg 也能启动」的实现基础（FR-044）。
+* **能力而非工具**。上层关心的是「能不能解码像素」，不是「ffmpeg 在哪」。
+  故对外暴露 ``Capability`` 枚举，工具是实现细节。
+* **三元组**：工具 + 版本 + 能力。后续标准的工具支持运行期自描述
+  （libHM 的类型查询、libaom 的 configString、VTM 的类型声明行），
+  ``ToolInfo.version`` 留给它们填，不硬编码版本检查逻辑。
+"""
+
+from __future__ import annotations
+
+import re
+import shutil
+import subprocess
+from dataclasses import dataclass, field
+from enum import Enum
+
+MIN_FFMPEG_MAJOR = 6
+"""低于此主版本的 ffmpeg 视为不满足要求。
+
+选 6 而非 8：H.264 的 export_mvs 与 venc_params 在 6.x 即可用，
+本机验证环境是 8.0.1（见 research §3）。
+"""
+
+
+class Capability(str, Enum):
+    """上层关心的能力，而非具体工具。
+
+    逐块能力**按标准分开** —— H.264 走 FFmpeg side data，
+    HEVC 走 libde265 C API，二者可用性独立（章程 IV.2：
+    缺 libde265 不该影响 H.264 分析）。
+    """
+
+    SYNTAX = "syntax"
+    """语法层解析。自研实现，无外部依赖，恒可用。"""
+
+    DEMUX = "demux"
+    """容器解封装（MP4/TS/MKV → ES）。"""
+
+    DECODE = "decode"
+    """像素层解码。"""
+
+    BLOCK_MV = "block_mv"
+    """H.264 逐块运动矢量。"""
+
+    BLOCK_QP = "block_qp"
+    """H.264 逐块 QP。"""
+
+    HEVC_BLOCKS = "hevc_blocks"
+    """HEVC 逐块信息（CB/PB/TU/IntraDir）。需 libde265。"""
+
+    HEVC_BLOCK_QP = "hevc_block_qp"
+    """HEVC 逐块 QP。需**打过补丁**的 libde265（见 v0.2 research §4）。"""
+
+
+CAPABILITY_LABELS_ZH: dict[Capability, str] = {
+    Capability.SYNTAX: "语法层分析",
+    Capability.DEMUX: "容器解封装",
+    Capability.DECODE: "像素层解码",
+    Capability.BLOCK_MV: "H.264 逐块运动矢量",
+    Capability.BLOCK_QP: "H.264 逐块 QP",
+    Capability.HEVC_BLOCKS: "HEVC 逐块信息",
+    Capability.HEVC_BLOCK_QP: "HEVC 逐块 QP",
+}
+
+
+class Availability(str, Enum):
+    AVAILABLE = "available"
+    TOOL_MISSING = "tool_missing"
+    VERSION_TOO_OLD = "version_too_old"
+    PROBE_FAILED = "probe_failed"
+
+
+@dataclass(frozen=True)
+class ToolInfo:
+    """一个外部工具的探测结果。"""
+
+    name: str
+    path: str | None
+    version: str | None
+    availability: Availability
+    detail_zh: str = ""
+
+    @property
+    def ok(self) -> bool:
+        return self.availability is Availability.AVAILABLE
+
+
+@dataclass(frozen=True)
+class CapabilityStatus:
+    """一项能力的可用性。``provider`` 为 None 表示无需外部工具。"""
+
+    capability: Capability
+    availability: Availability
+    provider: str | None = None
+    reason_zh: str = ""
+
+    @property
+    def ok(self) -> bool:
+        return self.availability is Availability.AVAILABLE
+
+    @property
+    def label_zh(self) -> str:
+        return CAPABILITY_LABELS_ZH[self.capability]
+
+
+@dataclass(frozen=True)
+class Registry:
+    """一次探测的完整结果。构造后不可变。"""
+
+    tools: dict[str, ToolInfo] = field(default_factory=dict)
+    capabilities: dict[Capability, CapabilityStatus] = field(default_factory=dict)
+
+    def tool(self, name: str) -> ToolInfo | None:
+        return self.tools.get(name)
+
+    def status(self, cap: Capability) -> CapabilityStatus:
+        return self.capabilities[cap]
+
+    def has(self, cap: Capability) -> bool:
+        return self.capabilities[cap].ok
+
+    def unavailable(self) -> list[CapabilityStatus]:
+        """不可用的能力，供 UI 提示（FR-044）。"""
+        return [s for s in self.capabilities.values() if not s.ok]
+
+
+_VERSION_RE = re.compile(r"version\s+n?(\d+)\.(\d+)(?:\.(\d+))?")
+
+
+def _run_version(path: str) -> tuple[str | None, str]:
+    """取 ``<tool> -version`` 首行的版本号。返回 (版本串, 诊断信息)。"""
+    try:
+        proc = subprocess.run(
+            [path, "-version"],
+            capture_output=True,
+            text=True,
+            timeout=10,
+            check=False,
+        )
+    except (OSError, subprocess.SubprocessError) as exc:
+        return None, f"执行失败：{exc}"
+    if proc.returncode != 0:
+        return None, f"退出码 {proc.returncode}"
+    first = (proc.stdout or proc.stderr).splitlines()
+    if not first:
+        return None, "无输出"
+    m = _VERSION_RE.search(first[0])
+    if not m:
+        return None, f"无法解析版本：{first[0][:60]}"
+    return ".".join(p for p in m.groups() if p), ""
+
+
+def _probe_pyav() -> ToolInfo:
+    """探测 PyAV。
+
+    逐块 side data（MV / venc_params）只能经 libavcodec 的 C 结构取得 ——
+    ffprobe 不导出其内容（实测 8.0.1）。故逐块能力额外依赖 PyAV，
+    这一点必须在能力清单里如实反映（章程 IV.2）。
+    """
+    try:
+        import av
+    except ImportError as exc:
+        return ToolInfo(
+            name="pyav",
+            path=None,
+            version=None,
+            availability=Availability.TOOL_MISSING,
+            detail_zh=f"未安装 PyAV（pip install av）：{exc}",
+        )
+    version = getattr(av, "__version__", None)
+    return ToolInfo(
+        name="pyav",
+        path=getattr(av, "__file__", None),
+        version=version,
+        availability=Availability.AVAILABLE,
+    )
+
+
+def _probe_libde265() -> ToolInfo:
+    """探测 libde265（HEVC 逐块分析用）。
+
+    区分三态：库缺失 / 库存在但无 QP 补丁 / 完全可用。
+    中间那态很重要 —— 未打补丁的系统 libde265 能给 CB/PB/TU，
+    只是拿不到 QP，此时应部分降级而非全盘不可用。
+    """
+    from video_analyzer.adapters.libde265 import bindings
+
+    try:
+        lib = bindings.load()
+    except bindings.Libde265Error as exc:
+        return ToolInfo(
+            name="libde265",
+            path=None,
+            version=None,
+            availability=Availability.TOOL_MISSING,
+            detail_zh=f"{exc.message_zh}（运行 scripts/build_libde265.sh 构建）",
+        )
+
+    detail = ""
+    if not lib.has_qp_export:
+        detail = (
+            "库未打 QP 导出补丁 —— 逐块 QP 不可用，"
+            "请用 scripts/build_libde265.sh 重新构建"
+        )
+    return ToolInfo(
+        name="libde265",
+        path=str(lib.path),
+        version=lib.version,
+        availability=Availability.AVAILABLE,
+        detail_zh=detail,
+    )
+
+
+def _probe_ffmpeg_tool(name: str) -> ToolInfo:
+    path = shutil.which(name)
+    if path is None:
+        return ToolInfo(
+            name=name,
+            path=None,
+            version=None,
+            availability=Availability.TOOL_MISSING,
+            detail_zh=f"PATH 中未找到 {name}",
+        )
+    version, err = _run_version(path)
+    if version is None:
+        return ToolInfo(
+            name=name,
+            path=path,
+            version=None,
+            availability=Availability.PROBE_FAILED,
+            detail_zh=err,
+        )
+    major = int(version.split(".")[0])
+    if major < MIN_FFMPEG_MAJOR:
+        return ToolInfo(
+            name=name,
+            path=path,
+            version=version,
+            availability=Availability.VERSION_TOO_OLD,
+            detail_zh=f"需要 {MIN_FFMPEG_MAJOR}.x 或更高，实测 {version}",
+        )
+    return ToolInfo(name=name, path=path, version=version, availability=Availability.AVAILABLE)
+
+
+def probe() -> Registry:
+    """探测外部工具并推导能力可用性。**本函数不抛异常。**"""
+    tools = {name: _probe_ffmpeg_tool(name) for name in ("ffmpeg", "ffprobe")}
+    tools["pyav"] = _probe_pyav()
+    tools["libde265"] = _probe_libde265()
+
+    caps: dict[Capability, CapabilityStatus] = {
+        # 语法层是自研实现，恒可用 —— 这正是章程 II 分层的收益
+        Capability.SYNTAX: CapabilityStatus(
+            capability=Capability.SYNTAX,
+            availability=Availability.AVAILABLE,
+            provider=None,
+            reason_zh="自研解析器，无外部依赖",
+        )
+    }
+
+    ff, fp, pyav = tools["ffmpeg"], tools["ffprobe"], tools["pyav"]
+    ffmpeg_ok = ff.ok and fp.ok
+    ffmpeg_broken = ff if not ff.ok else fp
+
+    # 容器解封装与像素解码只需 ffmpeg
+    for cap in (Capability.DEMUX, Capability.DECODE):
+        caps[cap] = (
+            CapabilityStatus(
+                capability=cap,
+                availability=Availability.AVAILABLE,
+                provider=f"ffmpeg {ff.version}",
+            )
+            if ffmpeg_ok
+            else CapabilityStatus(
+                capability=cap,
+                availability=ffmpeg_broken.availability,
+                provider=None,
+                reason_zh=f"{ffmpeg_broken.name}：{ffmpeg_broken.detail_zh}",
+            )
+        )
+
+    # 逐块能力额外需要 PyAV —— side data 内容只能经 C 结构取得
+    for cap in (Capability.BLOCK_MV, Capability.BLOCK_QP):
+        if not ffmpeg_ok:
+            caps[cap] = CapabilityStatus(
+                capability=cap,
+                availability=ffmpeg_broken.availability,
+                provider=None,
+                reason_zh=f"{ffmpeg_broken.name}：{ffmpeg_broken.detail_zh}",
+            )
+        elif not pyav.ok:
+            caps[cap] = CapabilityStatus(
+                capability=cap,
+                availability=pyav.availability,
+                provider=None,
+                reason_zh=pyav.detail_zh,
+            )
+        else:
+            caps[cap] = CapabilityStatus(
+                capability=cap,
+                availability=Availability.AVAILABLE,
+                provider=f"ffmpeg {ff.version} + PyAV {pyav.version}",
+            )
+
+    # HEVC 逐块能力独立于 FFmpeg —— libde265 是进程内 C API，
+    # 缺 ffmpeg 也能工作（只是拿不到 ES，但那是 DEMUX 的事）
+    de265 = tools["libde265"]
+    caps[Capability.HEVC_BLOCKS] = (
+        CapabilityStatus(
+            capability=Capability.HEVC_BLOCKS,
+            availability=Availability.AVAILABLE,
+            provider=f"libde265 {de265.version}",
+        )
+        if de265.ok
+        else CapabilityStatus(
+            capability=Capability.HEVC_BLOCKS,
+            availability=de265.availability,
+            provider=None,
+            reason_zh=de265.detail_zh,
+        )
+    )
+    # QP 需要补丁 —— 三态的第三态在此体现
+    if not de265.ok:
+        caps[Capability.HEVC_BLOCK_QP] = CapabilityStatus(
+            capability=Capability.HEVC_BLOCK_QP,
+            availability=de265.availability,
+            provider=None,
+            reason_zh=de265.detail_zh,
+        )
+    else:
+        from video_analyzer.adapters.libde265 import bindings
+
+        if bindings.qp_export_available():
+            caps[Capability.HEVC_BLOCK_QP] = CapabilityStatus(
+                capability=Capability.HEVC_BLOCK_QP,
+                availability=Availability.AVAILABLE,
+                provider=f"libde265 {de265.version}（含 QP 补丁）",
+            )
+        else:
+            caps[Capability.HEVC_BLOCK_QP] = CapabilityStatus(
+                capability=Capability.HEVC_BLOCK_QP,
+                availability=Availability.VERSION_TOO_OLD,
+                provider=None,
+                reason_zh=de265.detail_zh or "库未打 QP 导出补丁",
+            )
+
+    return Registry(tools=tools, capabilities=caps)

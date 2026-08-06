@@ -1,0 +1,19 @@
+.venv/
+__pycache__/
+*.py[cod]
+*.egg-info/
+build/
+dist/
+.pytest_cache/
+.ruff_cache/
+.DS_Store
+
+# 测试码流由 scripts/gen_fixtures.py 生成，不入库
+tests/fixtures/
+
+# 用户配置与会话临时产物
+config.toml
+.va_session/
+
+# 外部库构建产物（由 scripts/build_libde265.sh 生成）
+vendor/

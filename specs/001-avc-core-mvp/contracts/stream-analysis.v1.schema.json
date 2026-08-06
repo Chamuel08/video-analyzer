@@ -1,0 +1,280 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://github.com/wendong/video_analyzer/contracts/stream-analysis.v1.schema.json",
+  "title": "流分析报告 v1",
+  "description": "FR-037：导出的流分析 JSON。含容器信息、参数集、工具清单、逐帧索引与统计。",
+  "type": "object",
+  "required": [
+    "schema_version",
+    "generated_at",
+    "analyzer_version",
+    "media_source",
+    "elementary_stream",
+    "parameter_sets",
+    "coding_tools",
+    "frame_index",
+    "statistics",
+    "issues",
+    "capabilities"
+  ],
+  "additionalProperties": false,
+  "properties": {
+    "schema_version": { "const": "1.0" },
+    "generated_at": { "type": "string", "format": "date-time" },
+    "analyzer_version": { "type": "string" },
+    "media_source": { "$ref": "#/$defs/MediaSource" },
+    "elementary_stream": { "$ref": "#/$defs/ElementaryStream" },
+    "parameter_sets": {
+      "type": "array",
+      "items": { "$ref": "#/$defs/ParameterSetSummary" }
+    },
+    "coding_tools": {
+      "description": "结构见 coding-tools.v1.schema.json",
+      "$ref": "coding-tools.v1.schema.json"
+    },
+    "frame_index": {
+      "type": "array",
+      "items": { "$ref": "#/$defs/FrameIndexEntry" }
+    },
+    "statistics": { "$ref": "#/$defs/StreamStatistics" },
+    "issues": {
+      "type": "array",
+      "items": { "$ref": "#/$defs/AnalysisIssue" }
+    },
+    "capabilities": {
+      "type": "object",
+      "description": "章程 IV.2：本次分析中各能力的可用性，供消费者判断数据完整度",
+      "required": ["syntax", "pixel", "block"],
+      "additionalProperties": false,
+      "properties": {
+        "syntax": { "$ref": "#/$defs/CapabilityStatus" },
+        "pixel": { "$ref": "#/$defs/CapabilityStatus" },
+        "block": { "$ref": "#/$defs/CapabilityStatus" }
+      }
+    }
+  },
+  "$defs": {
+    "SourceKind": {
+      "enum": [
+        "internal",
+        "ffmpeg_probe",
+        "ffmpeg_decode",
+        "vtm_trace",
+        "hm_stats",
+        "libaom_inspect",
+        "derived"
+      ]
+    },
+    "AvailabilityState": {
+      "enum": [
+        "available",
+        "unavailable_unsupported",
+        "unavailable_tool_missing",
+        "unavailable_decode_failed",
+        "unavailable_not_loaded"
+      ]
+    },
+    "Severity": { "enum": ["info", "warning", "error", "critical"] },
+    "FrameType": { "enum": ["I", "P", "B", "SI", "SP", "unknown"] },
+    "CapabilityStatus": {
+      "type": "object",
+      "required": ["availability"],
+      "additionalProperties": false,
+      "properties": {
+        "availability": { "$ref": "#/$defs/AvailabilityState" },
+        "provider": { "type": ["string", "null"], "description": "如 ffmpeg 8.0.1" },
+        "reason_zh": { "type": ["string", "null"] }
+      }
+    },
+    "MediaSource": {
+      "type": "object",
+      "required": ["path", "container", "size_bytes", "tracks"],
+      "additionalProperties": false,
+      "properties": {
+        "path": { "type": "string" },
+        "container": {
+          "enum": ["mp4", "mpegts", "matroska", "raw_annexb", "ivf", "unknown"]
+        },
+        "size_bytes": { "type": "integer", "minimum": 0 },
+        "duration_sec": { "type": ["number", "null"] },
+        "tracks": { "type": "array", "items": { "$ref": "#/$defs/TrackInfo" } },
+        "source": { "$ref": "#/$defs/SourceKind" }
+      }
+    },
+    "TrackInfo": {
+      "type": "object",
+      "required": ["index", "codec", "is_supported"],
+      "additionalProperties": false,
+      "properties": {
+        "index": { "type": "integer", "minimum": 0 },
+        "track_id": { "type": ["integer", "null"], "description": "TS 场景为 PID" },
+        "codec": { "type": "string" },
+        "codec_type": {
+          "type": "string",
+          "description": "video / audio / subtitle 等，供消费者筛选轨道"
+        },
+        "width": { "type": ["integer", "null"] },
+        "height": { "type": ["integer", "null"] },
+        "frame_rate": { "type": ["string", "null"], "description": "分数字符串，如 25/1" },
+        "profile": { "type": ["string", "null"] },
+        "level": { "type": ["string", "null"] },
+        "pixel_format": { "type": ["string", "null"] },
+        "bit_depth": { "type": ["integer", "null"] },
+        "nb_frames": { "type": ["integer", "null"] },
+        "is_supported": { "type": "boolean" }
+      }
+    },
+    "ElementaryStream": {
+      "type": "object",
+      "required": ["codec", "format", "size_bytes", "timestamps"],
+      "additionalProperties": false,
+      "properties": {
+        "codec": { "enum": ["h264"] },
+        "format": { "enum": ["annexb", "obu"] },
+        "size_bytes": { "type": "integer", "minimum": 0 },
+        "exported_path": { "type": ["string", "null"] },
+        "origin_track": { "type": ["integer", "null"] },
+        "nal_count": { "type": ["integer", "null"], "minimum": 0 },
+        "au_count": { "type": ["integer", "null"], "minimum": 0 },
+        "timestamps": {
+          "type": "object",
+          "required": ["availability"],
+          "additionalProperties": false,
+          "properties": {
+            "availability": { "$ref": "#/$defs/AvailabilityState" },
+            "time_base": { "type": ["string", "null"] },
+            "reason_zh": { "type": ["string", "null"] }
+          }
+        }
+      }
+    },
+    "ParameterSetSummary": {
+      "type": "object",
+      "description": "参数集摘要。完整语法树不进导出 JSON（体积原因），仅导出关键字段与定位信息。",
+      "required": ["kind", "ps_id", "version", "first_nal_index", "elements"],
+      "additionalProperties": false,
+      "properties": {
+        "kind": { "enum": ["sps", "pps"] },
+        "ps_id": { "type": "integer", "minimum": 0 },
+        "version": {
+          "type": "integer",
+          "minimum": 1,
+          "description": "同 ps_id 被重定义时递增"
+        },
+        "first_nal_index": { "type": "integer", "minimum": 0 },
+        "bit_offset": { "type": "integer", "minimum": 0 },
+        "referenced_sps_version": { "type": ["integer", "null"] },
+        "elements": {
+          "type": "object",
+          "description": "语法元素名到取值的平铺映射，键为标准原文名",
+          "additionalProperties": {
+            "type": ["integer", "string", "boolean", "array", "null"]
+          }
+        }
+      }
+    },
+    "FrameIndexEntry": {
+      "type": "object",
+      "required": [
+        "decode_order",
+        "frame_type",
+        "is_idr",
+        "byte_offset",
+        "size_bytes"
+      ],
+      "additionalProperties": false,
+      "properties": {
+        "decode_order": { "type": "integer", "minimum": 0 },
+        "display_order": { "type": ["integer", "null"] },
+        "poc": { "type": ["integer", "null"] },
+        "frame_type": { "$ref": "#/$defs/FrameType" },
+        "is_idr": { "type": "boolean" },
+        "is_reference": { "type": ["boolean", "null"] },
+        "byte_offset": {
+          "type": "integer",
+          "minimum": 0,
+          "description": "该访问单元在 ES 中的起始字节偏移"
+        },
+        "size_bytes": { "type": "integer", "minimum": 0 },
+        "slice_count": { "type": ["integer", "null"], "minimum": 1 },
+        "slice_qp": {
+          "type": ["number", "null"],
+          "description": "多 slice 时为各 slice QP 均值；单 slice 时为其 SliceQPY"
+        },
+        "pts": { "type": ["integer", "null"] },
+        "dts": { "type": ["integer", "null"] },
+        "sps_ref": {
+          "type": ["array", "null"],
+          "description": "[ps_id, version] 二元组",
+          "items": { "type": "integer" },
+          "minItems": 2,
+          "maxItems": 2
+        },
+        "pps_ref": {
+          "type": ["array", "null"],
+          "items": { "type": "integer" },
+          "minItems": 2,
+          "maxItems": 2
+        }
+      }
+    },
+    "StreamStatistics": {
+      "type": "object",
+      "required": ["frame_count", "gop_summary"],
+      "additionalProperties": false,
+      "properties": {
+        "frame_count": { "type": "integer", "minimum": 0 },
+        "frame_type_counts": {
+          "type": "object",
+          "additionalProperties": { "type": "integer", "minimum": 0 }
+        },
+        "avg_bitrate_bps": { "type": ["number", "null"] },
+        "peak_bitrate_bps": {
+          "type": ["number", "null"],
+          "description": "1 秒滑窗峰值；帧率不可得时为 null"
+        },
+        "avg_frame_size_bytes": { "type": ["number", "null"] },
+        "max_frame_size_bytes": { "type": ["integer", "null"] },
+        "avg_qp": { "type": ["number", "null"] },
+        "min_qp": { "type": ["integer", "null"] },
+        "max_qp": { "type": ["integer", "null"] },
+        "gop_summary": {
+          "type": "object",
+          "required": ["gop_count"],
+          "additionalProperties": false,
+          "properties": {
+            "gop_count": { "type": "integer", "minimum": 0 },
+            "gop_lengths": {
+              "type": "array",
+              "items": { "type": "integer", "minimum": 1 }
+            },
+            "min_gop_length": { "type": ["integer", "null"] },
+            "max_gop_length": { "type": ["integer", "null"] },
+            "avg_gop_length": { "type": ["number", "null"] },
+            "is_closed_gop": { "type": ["boolean", "null"] },
+            "max_consecutive_b": { "type": ["integer", "null"] }
+          }
+        }
+      }
+    },
+    "AnalysisIssue": {
+      "type": "object",
+      "required": ["severity", "code", "message_zh"],
+      "additionalProperties": false,
+      "properties": {
+        "severity": { "$ref": "#/$defs/Severity" },
+        "code": {
+          "type": "string",
+          "pattern": "^[A-Z0-9_]+$",
+          "description": "稳定错误码，如 NAL_TRUNCATED"
+        },
+        "message_zh": { "type": "string", "minLength": 1 },
+        "frame_number": { "type": ["integer", "null"] },
+        "nal_index": { "type": ["integer", "null"] },
+        "bit_offset": { "type": ["integer", "null"] },
+        "byte_offset": { "type": ["integer", "null"] },
+        "source": { "$ref": "#/$defs/SourceKind" }
+      }
+    }
+  }
+}
