@@ -3,7 +3,9 @@
 **Branch**: `003-av1-analysis` | **Date**: 2026-08-03 | **Spec**: [spec.md](./spec.md)
 
 **Input**: Feature specification from `specs/003-av1-analysis/spec.md`
-**Status**: Planned —— 待 v0.2 交付后细化为任务级
+**Status**: **P0–P6 全部完成**（2026-08-07），61 项 AV1 测试。
+交付结果与实测数据见 [ROADMAP §v0.3](../ROADMAP.md)，
+决策记录见本文 Complexity Tracking
 
 ## Summary
 
@@ -114,15 +116,17 @@ src/video_analyzer/
 
 ## 实施阶段
 
-| 阶段 | 内容 | 完成判据 |
-|---|---|---|
-| **P0 research** | 上表五项实测 | `research.md` 完成 |
-| **P1 构建与容器** | libaom 构建脚本 + registry + IVF/WebM/AnnexB demux | 四种 AV1 输入均可抽 OBU 流并导出 |
-| **P2 语法层** | `syntax/av1/` 全套 | 与 `trace_headers` 零差异（SC-301）；坏流不崩溃 |
-| **P3 工具识别** | `syntax/av1/tools.py` | 6 组对照码流正确区分（SC-302） |
-| **P4 逐块接入** | `adapters/libaom/` | superblock 划分树与 inspect 输出一致（SC-303） |
-| **P5 显示顺序** | `show_existing_frame` 处理 | 显示顺序正确（SC-304） |
-| **P6 架构验收** | 改动行数统计 | `gui/`+`core/` 改动达标 |
+| 阶段 | 内容 | 完成判据 | 状态 |
+|---|---|---|---|
+| **P0 research** | 上表五项实测 | `research.md` 完成 | ✅ |
+| **P1 构建与容器** | libaom 构建脚本 + registry + IVF/WebM/AnnexB demux | 四种 AV1 输入均可抽 OBU 流并导出 | ✅ `demux/ivf.py` 实现读方向（16 项测试，含与 `adapters/libaom/ivf.py` 写方向的往返一致）；obu/ivf/mp4/webm/mkv 五种输入帧数一致 |
+| **P2 语法层** | `syntax/av1/` 全套 | 与 `trace_headers` 零差异（SC-301）；坏流不崩溃 | ✅ 33 项测试；OBU 切分与 trace_headers 逐项一致；三种坏流不崩溃 |
+| **P3 工具识别** | `syntax/av1/tools.py` | 6 组对照码流正确区分（SC-302） | ✅ 24 项工具；六组对照：CDEF / loop_restoration / film_grain / superres / 位深 / 分辨率切换(varies) |
+| **P4 逐块接入** | `adapters/libaom/` | superblock 划分树与 inspect 输出一致（SC-303） | ✅ 12 项测试；QP 与 inspect 原始 JSON 对账；网格由 `config.MI_SIZE` 决定 |
+| **P5 显示顺序** | `show_existing_frame` 处理 | 显示顺序正确（SC-304） | ✅ 44 个时间单元（30 解码 + 14 重显）；显示顺序恒等映射、无 None；重显帧不误报为关键帧 |
+| **P6 架构验收** | 改动行数统计 | `gui/`+`core/` 改动达标 | ✅ `gui/` 0 行、`core/` 31 行、`adapters/base` 0 行 |
+
+实测数据与踩到的坑见 [ROADMAP §v0.3](../ROADMAP.md)。
 
 ## 关键风险
 
@@ -137,5 +141,77 @@ src/video_analyzer/
 
 ## Complexity Tracking
 
-Phase 0 完成后填写。**`NalUnit` 的泛化决策必须记录在此**，
-无论选哪条路——它是本 feature 对 v0.1 抽象的最主要检验点。
+### 1. `NalUnit` 的泛化决策 —— **选择：复用，不泛化也不并列新建**
+
+风险表列了两条路（泛化为 `CodedUnit` / 并列引入 `ObuUnit`），
+实施时选了第三条：**OBU 直接复用 `NalUnit` 作展示容器**，
+字段语义就地对齐（`nal_type ← obu_type`，`label_override` 用 AV1 名称）。
+见 `syntax/av1/parser.py` 的 `_make_nal_unit`。
+
+理由：`gui/` 的语法树视图消费 `NalUnit`，新建并列类型必然波及 `gui/`，
+与 SC-204 的零改动目标冲突。实测结果印证了这个选择 ——
+`gui/` 因 AV1 的改动为 **0 行**。
+
+代价（如实记录）：
+* `nal_ref_idc` 对 AV1 无意义，填 0 而非标为不可得
+* 类名与 AV1 术语不符 —— 读 `syntax/av1/` 的人会看到 "nal" 字样。
+  已用 `label_override` 保证**用户可见文本**是 AV1 术语，
+  错配仅存在于代码内部
+* 若 v0.4 的 VVC 或后续标准再出现结构差异更大的编码单元，
+  这个决定可能需要重新评估
+
+### 2. `FrameType` 的处理 —— **偏离风险表的预案**
+
+风险表原定「`FrameType` 增加 AV1 专用取值而非强行映射」。
+实施采用的是：**映射到既有 I/P，同时在 `ParsedFrame.frame_type_raw`
+保留 AV1 原始取值**（`frame_type_to_model`）。
+
+映射规则：`KEY`/`INTRA_ONLY` → I，`INTER`/`SWITCH` → P。
+AV1 没有帧级的 B 概念（双向预测由复合模式表达），故不映射到 B。
+
+这不违反章程 I（不伪造语义）—— 原值未丢失，UI 可显示 `frame_type_raw`。
+但确实与 plan 的预案不同，记录在此以便复查：
+若统计或 UI 需要区分 `SWITCH` 与 `INTER`，届时应改为增加枚举取值。
+
+### 3. `is_irap` 判定收进 `syntax/registry`（新增抽象）
+
+**这是 v0.3 检验出的抽象缺口。** `core/index_builder.py` 原有两处硬编码：
+
+```python
+is_idr = 16 <= first.nal_type <= 23 if es.codec == "hevc" else first.nal_type == 5
+```
+
+AV1 接入后这套判定直接失效 —— `ParsedFrame.nal_type` 返回
+`OBU_FRAME`(6)，关键帧永远判不出来（实测 `is_idr` 全为 False，
+跳转逻辑没有可用入口点）。
+
+处理：给 `CodecSyntax` 加 `is_irap`，三个标准各自实现
+（H.264 看 `nal_type==5`、HEVC 看 16–23、AV1 看 `frame_type` 且排除
+`show_existing_frame`）。`core/` 的 codec 分支因此**净减两处**。
+
+代价：`CodecSyntax` 协议多一个成员，`_build_light` 多传一个参数。
+轻量模式的 `LightSlice` 没有 `header` 属性，故传 `getattr(first, "header", None)`
+—— H.264/HEVC 的 `is_irap` 只看 `nal_type`，不受影响。
+
+### 4. IVF 的读写方向分置两层
+
+* **写**：`adapters/libaom/ivf.py` —— OBU → IVF，供 inspect 消费
+  （research §2：inspect 只吃 IVF）。属 adapter 内部实现细节。
+* **读**：`demux/ivf.py` —— IVF → OBU，产出 ES。按章程 III 属 demux。
+
+两者互为逆操作却分属不同层，有重复风险（各自一份 IVF 头结构常量）。
+用往返测试（`test_roundtrip_with_libaom_writer`、
+`test_roundtrip_preserves_real_fixture`）锁住一致性，
+防止两边对格式的理解产生分歧。
+
+顺带修正：`extract_es` 原先硬编码 `format="annexb"`，
+AV1 应为 `"obu"`（契约 v0.1 已预留该取值）。
+
+### 5. `adapters/libaom/runner.py` 未创建
+
+plan 的源码结构列了该文件（复用 `adapters/ffmpeg/runner.py` 的子进程封装）。
+实施时 `blockdata.py` 直接用 `subprocess` 调 inspect，未经 runner 层。
+
+这意味着 inspect 调用**没有**复用 v0.1 的取消令牌与超时机制
+（`blockdata.py` 自带 `INSPECT_TIMEOUT = 120.0` 常量）。
+待办：接 GUI 时若需取消长时间的 inspect 调用，须补这一层。
