@@ -81,8 +81,16 @@ class Sps:
     sps_sbtmvp_enabled_flag: int
     sps_amvr_enabled_flag: int
     sps_bdof_enabled_flag: int
+    sps_bdof_control_present_in_ph_flag: int
+    """BDOF 的开关是否可在 PH 中逐图像覆盖。
+
+    这类 `*_control_present_in_ph_flag` 决定 PH 里有无对应字段 ——
+    slice header 解析必须知道，否则字段错位。
+    """
     sps_smvd_enabled_flag: int
     sps_dmvr_enabled_flag: int
+    sps_dmvr_control_present_in_ph_flag: int
+    sps_prof_control_present_in_ph_flag: int
     sps_mmvd_enabled_flag: int
     sps_sbt_enabled_flag: int
     sps_affine_enabled_flag: int
@@ -325,10 +333,13 @@ def _parse_inter_intra_tools(
     从位 209 一直到 400+（research §2）。此处按规范解其结构以正确
     推进比特位置，但不保留内容（本工具不展示 RPL 明细）。
     """
-    out: dict[str, int] = {}
+    out: dict[str, int] = {
+        # 条件字段的默认值 —— 未出现在码流中即为 0（规范的推断值），
+        # 不能留缺键让 dataclass 构造失败
+        "sps_prof_control_present_in_ph_flag": 0,
+    }
 
-    if tb.flag("sps_idr_rpl_present_flag"):
-        pass
+    tb.flag("sps_idr_rpl_present_flag")
     rpl1_same = tb.flag("sps_rpl1_same_as_rpl0_flag")
     for i in range(1 if rpl1_same else 2):
         num_lists = tb.ue(f"sps_num_ref_pic_lists[{i}]")
@@ -348,12 +359,17 @@ def _parse_inter_intra_tools(
 
     out["sps_amvr_enabled_flag"] = tb.flag("sps_amvr_enabled_flag")
     out["sps_bdof_enabled_flag"] = tb.flag("sps_bdof_enabled_flag")
+    bdof_in_ph = 0
     if out["sps_bdof_enabled_flag"]:
-        tb.flag("sps_bdof_control_present_in_ph_flag")
+        bdof_in_ph = tb.flag("sps_bdof_control_present_in_ph_flag")
+    out["sps_bdof_control_present_in_ph_flag"] = bdof_in_ph
+
     out["sps_smvd_enabled_flag"] = tb.flag("sps_smvd_enabled_flag")
     out["sps_dmvr_enabled_flag"] = tb.flag("sps_dmvr_enabled_flag")
+    dmvr_in_ph = 0
     if out["sps_dmvr_enabled_flag"]:
-        tb.flag("sps_dmvr_control_present_in_ph_flag")
+        dmvr_in_ph = tb.flag("sps_dmvr_control_present_in_ph_flag")
+    out["sps_dmvr_control_present_in_ph_flag"] = dmvr_in_ph
     out["sps_mmvd_enabled_flag"] = tb.flag("sps_mmvd_enabled_flag")
     if out["sps_mmvd_enabled_flag"]:
         tb.flag("sps_mmvd_fullpel_only_enabled_flag")
@@ -367,7 +383,9 @@ def _parse_inter_intra_tools(
         if out["sps_amvr_enabled_flag"]:
             tb.flag("sps_affine_amvr_enabled_flag")
         if tb.flag("sps_affine_prof_enabled_flag"):
-            tb.flag("sps_prof_control_present_in_ph_flag")
+            out["sps_prof_control_present_in_ph_flag"] = tb.flag(
+                "sps_prof_control_present_in_ph_flag"
+            )
 
     tb.flag("sps_bcw_enabled_flag")
     out["sps_ciip_enabled_flag"] = tb.flag("sps_ciip_enabled_flag")
