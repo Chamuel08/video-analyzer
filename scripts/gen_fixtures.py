@@ -18,6 +18,7 @@ import random
 import shutil
 import subprocess
 import sys
+import tempfile
 from pathlib import Path
 
 # 固定种子：坏流构造必须可复现，否则测试失败无法归因（章程 VII.4）
@@ -494,12 +495,128 @@ def _strip_sequence_headers(data: bytes) -> bytes:
     return b"".join(keep)
 
 
+# --------------------------------------------------------- VVC (v0.4)
+
+VVC_ENCODER = "vvencFFapp"
+"""Fraunhofer vvenc（brew install vvenc）。
+
+用 FFapp 而非 vvencapp —— 前者接受 VTM 风格的工具开关
+（--ALF/--LMCS/...），造对照流必需。
+"""
+
+VVC_PRESET = "faster"
+VVC_QP = 32
+
+
+def _vvc_available() -> bool:
+    return shutil.which(VVC_ENCODER) is not None
+
+
+def encode_vvc(
+    out: Path,
+    *,
+    size: str = "320x240",
+    frames: int = 20,
+    tools: list[str] | None = None,
+    qp: int = VVC_QP,
+) -> None:
+    """用 testsrc2 合成源编码一条 VVC 流。
+
+    **两步**：vvenc 只吃 YUV，故先用 ffmpeg 合成裸 YUV 再编码。
+    这与 H.264/HEVC/AV1 的单步不同（那些编码器都在 ffmpeg 里）。
+    """
+    width, height = size.split("x")
+    with tempfile.TemporaryDirectory(prefix="va_vvc_") as tmp:
+        yuv = Path(tmp) / "src.yuv"
+        ffmpeg(
+            "-f", "lavfi", "-i", SRC.format(size=size),
+            "-frames:v", str(frames), "-pix_fmt", "yuv420p", str(yuv),
+        )
+        argv = [
+            VVC_ENCODER, "-i", str(yuv), "-s", size, "-fr", "25",
+            "-f", str(frames), "--preset", VVC_PRESET, "-q", str(qp),
+            *(tools or []),
+            "-b", str(out),
+        ]
+        run(argv)
+
+
+def _mux_vvc(raw: Path, out: Path) -> None:
+    """裸 VVC 流封装进容器。
+
+    **必须补时间戳**：裸 .266 流无 PTS，ts/mkv 的 muxer 会直接拒绝
+    （"first pts and dts value must be set"），mp4 会静默丢掉一帧
+    （20 帧只封进 19）。`setts` 按帧率生成 PTS，与 gen_hevc 同法。
+
+    mp4 不显式给 `-tag:v` —— 加了会与 setts 冲突（Invalid argument），
+    ffmpeg 自己会选 vvc1。
+    """
+    ffmpeg("-r", "25", "-i", str(raw), "-c:v", "copy",
+           "-bsf:v", "setts=ts=N/25/TB", str(out))
+
+
+def gen_vvc(out: Path) -> None:
+    """VVC 基础流、容器变体与工具对照流（v0.4）。"""
+    if not _vvc_available():
+        print(f"VVC 流：跳过 —— PATH 中无 {VVC_ENCODER}（brew install vvenc）")
+        return
+
+    print("VVC 流：")
+    raw = out / "vvc_basic.266"
+    encode_vvc(raw)
+    log("vvc_basic.266", raw)
+
+    for ext in ("mp4", "ts", "mkv"):
+        dst = out / f"vvc_basic.{ext}"
+        _mux_vvc(raw, dst)
+        log(f"vvc_basic.{ext}", dst)
+
+    # 工具对照流：15 组，全部实测在 SPS 标志位上真实翻转
+    # （research §5 —— 不像 SVT-AV1 会忽略开关）
+    for tool in (
+        "ALF", "LMCS", "LFNST", "SBT", "BDOF", "Affine", "Geo",
+        "MIP", "ISP", "SAO", "CIIP", "MMVD", "DMVR", "IBC", "JointCbCr",
+    ):
+        for state in (1, 0):
+            dst = out / f"vvc_{tool.lower()}_{'on' if state else 'off'}.266"
+            encode_vvc(dst, frames=10, tools=[f"--{tool}={state}"])
+            log(dst.name, dst)
+
+    # 双树（亮度/色度独立划分，VVC 特有难点之一）
+    for state in (1, 0):
+        dst = out / f"vvc_dualtree_{'on' if state else 'off'}.266"
+        encode_vvc(dst, frames=10, tools=[f"--DualITree={state}"])
+        log(dst.name, dst)
+
+    # 单帧（IDR only，最小语法层用例）
+    dst = out / "vvc_single_frame.266"
+    encode_vvc(dst, frames=1)
+    log("vvc_single_frame.266", dst)
+
+    # 坏流：语法层必须不崩溃（章程 I.2）
+    data = raw.read_bytes()
+    p = out / "vvc_corrupt_truncated.266"
+    p.write_bytes(data[: int(len(data) * 0.6)])
+    log("vvc_corrupt_truncated.266", p)
+
+    rng = random.Random(CORRUPT_SEED)
+    buf = bytearray(data)
+    for _ in range(40):
+        # 跳过起始的参数集区域，只翻 slice 数据的位
+        pos = rng.randrange(512, len(buf))
+        buf[pos] ^= 1 << rng.randrange(8)
+    p = out / "vvc_corrupt_bitflip.266"
+    p.write_bytes(bytes(buf))
+    log("vvc_corrupt_bitflip.266", p)
+
+
 GROUPS = {
     "basic": gen_basic,
     "tools": gen_tools,
     "edge": gen_edge_and_corrupt,
     "hevc": gen_hevc,
     "av1": gen_av1,
+    "vvc": gen_vvc,
     "large": gen_large,
 }
 
@@ -522,7 +639,7 @@ def main() -> int:
     out: Path = args.out
     out.mkdir(parents=True, exist_ok=True)
 
-    groups = args.only or ["basic", "tools", "edge", "hevc", "av1"]
+    groups = args.only or ["basic", "tools", "edge", "hevc", "av1", "vvc"]
     if args.large and "large" not in groups:
         groups.append("large")
 

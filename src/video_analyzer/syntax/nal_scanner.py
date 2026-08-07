@@ -30,10 +30,39 @@ HEVC_VCL_TYPES = frozenset(range(0, 32))
 HEVC_AU_DELIMITER_TYPES = frozenset({32, 33, 34, 35, 39, 40})
 """VPS/SPS/PPS/AUD/前缀SEI/后缀SEI —— 出现在 VCL 之后时标志新 AU。"""
 
+# VVC/H.266（§7.4.2.2）：VCL 是 0–11，非 VCL 是 12–31。
+# **与 HEVC 的分界线不同** —— HEVC 在 32 处分界，VVC 在 12 处。
+# 硬套 HEVC 的表会把 SPS(15)/PPS(16)/APS(17) 误判为 VCL。
+VVC_VCL_TYPES = frozenset(range(0, 12))
+VVC_AU_DELIMITER_TYPES = frozenset({12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 23, 24})
+"""OPI/DCI/VPS/SPS/PPS/APS(前缀)/APS(后缀)/PH/AUD/EOS/EOB/SEI ——
+出现在 VCL 之后时标志新 AU（VVC §7.4.2.4.3）。
+
+注意 VVC 新增了 **PH_NUT(19)**（图像头独立成 NAL），
+它是新 AU 的强信号；APS 有前缀(17)与后缀(18)两种。
+"""
+
 HEVC_IRAP_TYPES = frozenset(range(16, 24))
 """HEVC 的 IRAP（随机接入点）：BLA/IDR/CRA，对应 H.264 的 IDR。"""
 
-_HEADER_BYTES = {"h264": 1, "hevc": 2}
+VVC_IRAP_TYPES = frozenset({7, 8, 9})
+"""VVC 的 IRAP：IDR_W_RADL(7)、IDR_N_LP(8)、CRA_NUT(9)。
+
+**GDR_NUT(10) 不算 IRAP** —— 渐进解码刷新需要多帧才恢复完整画面，
+从它起解会得到不完整图像。跳转入口只认真正可独立解码的点
+（章程 I.1：不给用户错误的可跳转承诺）。
+"""
+
+_HEADER_BYTES = {"h264": 1, "hevc": 2, "vvc": 2}
+
+_AUD_TYPE = {"h264": 9, "hevc": 35, "vvc": 20}
+"""访问单元分隔符的 NAL 类型（各标准取值不同）。"""
+
+_AU_DELIMITERS = {
+    "h264": AU_DELIMITER_TYPES,
+    "hevc": HEVC_AU_DELIMITER_TYPES,
+    "vvc": VVC_AU_DELIMITER_TYPES,
+}
 
 MAX_NAL_BYTES = 128 * 1024 * 1024
 """单个 NAL 的长度上限。超过视为码流损坏（边界场景：超大 NAL 保护）。"""
@@ -64,9 +93,16 @@ class RawNal:
     HEVC 的参考性由 nal_unit_type 本身决定（见 §7.4.2.2）。"""
     forbidden_zero_bit: int
     header_bytes: int = 1
-    """NAL 头字节数：H.264 为 1，HEVC 为 2。
+    """NAL 头字节数：H.264 为 1，HEVC 与 VVC 为 2。
 
-    影响 rbsp_body 的起点 —— HEVC 要跳过两字节才是 RBSP。
+    影响 rbsp_body 的起点 —— HEVC/VVC 要跳过两字节才是 RBSP。
+    """
+    codec: str = "h264"
+    """所属标准，决定 NAL 类型表。
+
+    **不能只靠 header_bytes 区分** —— HEVC 与 VVC 都是 2 字节头，
+    但类型分界线不同（HEVC 的 VCL 是 0–31，VVC 是 0–11）。
+    只看头长度会把 VVC 的 SPS(15)/PPS(16)/APS(17) 误判为 VCL。
     """
     nuh_layer_id: int = 0
     """HEVC 的层标识（多层扩展用）。H.264 恒为 0。"""
@@ -84,13 +120,17 @@ class RawNal:
 
     @property
     def is_vcl(self) -> bool:
+        if self.codec == "vvc":
+            return self.nal_type in VVC_VCL_TYPES
         if self.header_bytes == 2:  # HEVC
             return self.nal_type in HEVC_VCL_TYPES
         return self.nal_type in VCL_TYPES
 
     @property
     def is_irap(self) -> bool:
-        """随机接入点：H.264 的 IDR 或 HEVC 的 BLA/IDR/CRA。"""
+        """随机接入点：H.264 的 IDR、HEVC 的 BLA/IDR/CRA、VVC 的 IDR/CRA/GDR。"""
+        if self.codec == "vvc":
+            return self.nal_type in VVC_IRAP_TYPES
         if self.header_bytes == 2:
             return self.nal_type in HEVC_IRAP_TYPES
         return self.nal_type == 5
@@ -202,20 +242,23 @@ def scan(data: bytes, *, codec: str = "h264") -> list[RawNal]:
                 start_code_length=sc_len,
                 payload_offset=payload_offset,
                 payload_length=payload_length,
-                # HEVC 头：forbidden(1) nal_unit_type(6) nuh_layer_id(6)
-                #          temporal_id_plus1(3)  —— 跨两字节
-                # H.264 头：forbidden(1) nal_ref_idc(2) nal_unit_type(5)
-                nal_type=(
-                    (header >> 1) & 0x3F if header_bytes == 2 else header & 0x1F
-                ),
+                # 三种头布局各不相同：
+                # H.264：forbidden(1) nal_ref_idc(2) nal_unit_type(5)
+                # HEVC ：forbidden(1) nal_unit_type(6) nuh_layer_id(6)
+                #        temporal_id_plus1(3)  —— 跨两字节
+                # VVC  ：forbidden(1) nuh_reserved_zero(1) nuh_layer_id(6)
+                #        nal_unit_type(5) temporal_id_plus1(3)
+                #
+                # **VVC 的 type 在第二字节高 5 位，不在第一字节** ——
+                # 硬套 HEVC 的取法会得到完全错误的类型。
+                # 依据：trace_headers 显示 nuh_layer_id 在位 2、
+                # nal_unit_type 在位 8（见 specs/004 research §2）。
+                nal_type=_parse_nal_type(header, header2, codec, header_bytes),
                 nal_ref_idc=0 if header_bytes == 2 else (header >> 5) & 0x03,
                 forbidden_zero_bit=(header >> 7) & 0x01,
                 header_bytes=header_bytes,
-                nuh_layer_id=(
-                    ((header & 0x01) << 5) | (header2 >> 3)
-                    if header_bytes == 2
-                    else 0
-                ),
+                codec=codec,
+                nuh_layer_id=_parse_layer_id(header, header2, codec, header_bytes),
                 temporal_id=(header2 & 0x07) - 1 if header_bytes == 2 else 0,
                 truncated=truncated,
             )
@@ -227,6 +270,24 @@ def scan(data: bytes, *, codec: str = "h264") -> list[RawNal]:
         sc_offset, sc_len = nxt
 
     return nals
+
+
+def _parse_nal_type(header: int, header2: int, codec: str, header_bytes: int) -> int:
+    """按标准取 nal_unit_type。见 scan() 内的头布局注释。"""
+    if codec == "vvc":
+        return (header2 >> 3) & 0x1F
+    if header_bytes == 2:  # HEVC
+        return (header >> 1) & 0x3F
+    return header & 0x1F
+
+
+def _parse_layer_id(header: int, header2: int, codec: str, header_bytes: int) -> int:
+    """按标准取 nuh_layer_id。"""
+    if codec == "vvc":
+        return header & 0x3F
+    if header_bytes == 2:  # HEVC
+        return ((header & 0x01) << 5) | (header2 >> 3)
+    return 0
 
 
 def _looks_truncated(data: bytes, start: int, end: int) -> bool:
@@ -270,13 +331,9 @@ def assign_access_units(
         if nal.is_vcl:
             if first_mb_zero.get(nal.index, True) and not au_opened_by_prefix:
                 starts_new = True
-        elif nal.nal_type == (35 if codec == "hevc" else 9):  # AUD
+        elif nal.nal_type == _AUD_TYPE.get(codec, 9):
             starts_new = not au_opened_by_prefix or seen_vcl
-        elif (
-            nal.nal_type
-            in (HEVC_AU_DELIMITER_TYPES if codec == "hevc" else AU_DELIMITER_TYPES)
-            and seen_vcl
-        ):
+        elif nal.nal_type in _AU_DELIMITERS.get(codec, AU_DELIMITER_TYPES) and seen_vcl:
             starts_new = True
 
         if starts_new or au < 0:
