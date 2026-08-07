@@ -14,6 +14,7 @@ _BSF_BY_CODEC = {
     # AV1 的 OBU 在容器里已是标准形式，无需 bsf 转换 ——
     # 但需要一个占位以通过 supported_codecs 检查
     "av1": None,
+    "vvc": "vvc_mp4toannexb",
 }
 
 

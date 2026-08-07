@@ -12,7 +12,7 @@ from video_analyzer.adapters.ffmpeg.runner import CancelToken, run_json
 from video_analyzer.models.enums import ContainerKind, SourceKind
 from video_analyzer.models.stream import MediaSource, TrackInfo
 
-SUPPORTED_CODECS = frozenset({"h264", "hevc", "av1"})
+SUPPORTED_CODECS = frozenset({"h264", "hevc", "av1", "vvc"})
 """v0.1 支持的编码。后续版本扩展此集合。"""
 
 _FORMAT_MAP: dict[str, ContainerKind] = {
@@ -24,6 +24,7 @@ _FORMAT_MAP: dict[str, ContainerKind] = {
     "hevc": ContainerKind.RAW_ANNEXB,
     "obu": ContainerKind.RAW_ANNEXB,
     "av1": ContainerKind.RAW_ANNEXB,
+    "vvc": ContainerKind.RAW_ANNEXB,
     "ivf": ContainerKind.IVF,
 }
 

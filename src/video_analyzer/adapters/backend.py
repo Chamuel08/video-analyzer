@@ -57,9 +57,18 @@ def probe_media(path, *, backend: Backend | None = None, cancel=None):
         try:
             return fn(path)
         except ProbeError as exc:
+            # **真回退到 ffprobe**，而非把错误直接抛给调用方。
+            # PyAV 对某些容器/编码组合拿不到 codec（实测 Matroska
+            # 里的 VVC），而 ffprobe 认得 —— 原实现在此处放弃，
+            # 用户会看到一个本可避免的「不支持」。
+            from video_analyzer.adapters.ffmpeg.probe import probe_media as ff
             from video_analyzer.adapters.ffmpeg.runner import ExternalToolError
 
-            raise ExternalToolError(exc.message_zh, argv=["pyav"]) from exc
+            try:
+                return ff(path, cancel=cancel)
+            except ExternalToolError:
+                # 两个后端都失败：报 PyAV 的原因（更具体）
+                raise ExternalToolError(exc.message_zh, argv=["pyav"]) from exc
 
     from video_analyzer.adapters.ffmpeg.probe import probe_media as fn
 
@@ -109,9 +118,19 @@ def extract_annexb(
             fn(source_path, track_index, codec, out_path, cancel=cancel)
             return
         except ExtractError as exc:
+            # 真回退到 ffmpeg 子进程，同 probe_media 的理由 ——
+            # PyAV 处理不了某些容器/编码组合（实测 Matroska + VVC
+            # 报 Errno 22），而 ffmpeg CLI 能正常抽取。
+            from video_analyzer.adapters.ffmpeg.extract import (
+                extract_annexb as ff,
+            )
             from video_analyzer.adapters.ffmpeg.runner import ExternalToolError
 
-            raise ExternalToolError(exc.message_zh, argv=["pyav"]) from exc
+            try:
+                ff(source_path, track_index, codec, out_path, cancel=cancel)
+                return
+            except ExternalToolError:
+                raise ExternalToolError(exc.message_zh, argv=["pyav"]) from exc
 
     from video_analyzer.adapters.ffmpeg.extract import extract_annexb as fn
 

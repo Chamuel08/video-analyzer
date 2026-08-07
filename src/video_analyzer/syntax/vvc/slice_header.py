@@ -115,6 +115,16 @@ class SliceHeader:
         """
         return self.nal_type in (7, 8, 9)
 
+    def slice_qp(self, pps) -> int | None:
+        """切片 QP = PPS 的 init_qp + sh_qp_delta。
+
+        方法放在 header 上而非外层 —— `core/index_builder` 按
+        `s.header.slice_qp(pps)` 调用（与 h264/hevc 的约定一致）。
+        """
+        if pps is None:
+            return None
+        return pps.init_qp + self.sh_qp_delta
+
 
 def parse_slice_header(
     payload: bytes, base_bit_offset: int, *, nal_type: int, sps, pps

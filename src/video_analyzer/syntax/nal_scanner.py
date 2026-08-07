@@ -14,6 +14,7 @@ trailing_zero_8bits：NAL 末尾可能跟对齐零字节，须从长度中剔除
 
 from __future__ import annotations
 
+import dataclasses
 from dataclasses import dataclass, field
 
 from video_analyzer.models.enums import NalType
@@ -351,18 +352,15 @@ def assign_access_units(
 
 
 def _with_au(nal: RawNal, au_index: int) -> RawNal:
-    return RawNal(
-        index=nal.index,
-        start_code_offset=nal.start_code_offset,
-        start_code_length=nal.start_code_length,
-        payload_offset=nal.payload_offset,
-        payload_length=nal.payload_length,
-        nal_type=nal.nal_type,
-        nal_ref_idc=nal.nal_ref_idc,
-        forbidden_zero_bit=nal.forbidden_zero_bit,
-        au_index=au_index,
-        truncated=nal.truncated,
-    )
+    """只改 au_index，其余字段原样保留。
+
+    **必须用 dataclasses.replace 而非手工列字段** —— 手工列会漏。
+    原实现漏了 header_bytes / codec / nuh_layer_id / temporal_id，
+    于是 assign_access_units 之后的 RawNal 退回 h264 的默认值
+    （1 字节 NAL 头），`rbsp_body` 少跳一个字节，整个解析全错
+    （实测 VVC 的 SPS 从 320x240 变成 0x1）。
+    """
+    return dataclasses.replace(nal, au_index=au_index)
 
 
 def summarize(nals: list[RawNal], *, codec: str = "h264") -> dict[str, int]:

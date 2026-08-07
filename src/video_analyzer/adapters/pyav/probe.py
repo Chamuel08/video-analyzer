@@ -16,7 +16,7 @@ from pathlib import Path
 from video_analyzer.models.enums import ContainerKind, SourceKind
 from video_analyzer.models.stream import MediaSource, TrackInfo
 
-SUPPORTED_CODECS = frozenset({"h264", "hevc", "av1"})
+SUPPORTED_CODECS = frozenset({"h264", "hevc", "av1", "vvc"})
 
 _FORMAT_MAP: dict[str, ContainerKind] = {
     "mov,mp4,m4a,3gp,3g2,mj2": ContainerKind.MP4,
@@ -27,6 +27,7 @@ _FORMAT_MAP: dict[str, ContainerKind] = {
     "hevc": ContainerKind.RAW_ANNEXB,
     "obu": ContainerKind.RAW_ANNEXB,
     "av1": ContainerKind.RAW_ANNEXB,
+    "vvc": ContainerKind.RAW_ANNEXB,
     "ivf": ContainerKind.IVF,
 }
 
@@ -173,6 +174,18 @@ def probe_media(path: Path) -> MediaSource:
             float(container.duration) / av.time_base if container.duration else None
         )
         tracks = tuple(_track_from_stream(s) for s in container.streams)
+
+        # PyAV 对某些容器/编码组合拿不到 codec_context（实测
+        # Matroska 里的 VVC：codec_context 为 None，stream.codec 也是）。
+        # 此时 codec 名为空串，轨道会被误判为「不支持」——
+        # 抛 ProbeError 让 backend 回退到 ffprobe（它认得），
+        # 而不是报一个错误的「暂不支持」（章程 I.1）。
+        video = [t for t in tracks if t.codec_type == "video"]
+        if video and all(not t.codec for t in video):
+            raise ProbeError(
+                f"PyAV 无法识别 {container.format.name} 容器中的视频编码"
+            )
+
         return MediaSource(
             path=path,
             container=_container_kind(container.format.name),
