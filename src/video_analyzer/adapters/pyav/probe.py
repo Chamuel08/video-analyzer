@@ -16,7 +16,7 @@ from pathlib import Path
 from video_analyzer.models.enums import ContainerKind, SourceKind
 from video_analyzer.models.stream import MediaSource, TrackInfo
 
-SUPPORTED_CODECS = frozenset({"h264", "hevc"})
+SUPPORTED_CODECS = frozenset({"h264", "hevc", "av1"})
 
 _FORMAT_MAP: dict[str, ContainerKind] = {
     "mov,mp4,m4a,3gp,3g2,mj2": ContainerKind.MP4,
@@ -25,6 +25,8 @@ _FORMAT_MAP: dict[str, ContainerKind] = {
     # 裸 Annex-B 流：ffmpeg/PyAV 用编码名作 format 名
     "h264": ContainerKind.RAW_ANNEXB,
     "hevc": ContainerKind.RAW_ANNEXB,
+    "obu": ContainerKind.RAW_ANNEXB,
+    "av1": ContainerKind.RAW_ANNEXB,
     "ivf": ContainerKind.IVF,
 }
 
@@ -92,9 +94,23 @@ def _level_from_extradata(codec_ctx) -> str | None:
     return None
 
 
+def _codec_name(codec_ctx) -> str:
+    """取规范编码名。
+
+    PyAV 的 `codec_context.name` 给的是**解码器名**（如 libdav1d、
+    libopenh264），而我们按编码名分派（av1、h264）。
+    `codec.canonical_name` 才是规范名。
+    """
+    if codec_ctx is None:
+        return ""
+    codec = getattr(codec_ctx, "codec", None)
+    canonical = getattr(codec, "canonical_name", None) if codec else None
+    return (canonical or codec_ctx.name or "").lower()
+
+
 def _track_from_stream(stream) -> TrackInfo:
     cc = stream.codec_context
-    codec = (cc.name or "").lower() if cc else ""
+    codec = _codec_name(cc)
     stream_type = stream.type or ""
 
     width = height = None

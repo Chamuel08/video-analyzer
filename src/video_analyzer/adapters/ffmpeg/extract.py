@@ -10,7 +10,13 @@ from pathlib import Path
 
 from video_analyzer.adapters.ffmpeg.runner import CancelToken, run
 
-_BSF_BY_CODEC = {"h264": "h264_mp4toannexb", "hevc": "hevc_mp4toannexb"}
+_BSF_BY_CODEC = {
+    "h264": "h264_mp4toannexb",
+    "hevc": "hevc_mp4toannexb",
+    # AV1 的 OBU 在容器里已是标准形式，无需 bsf 转换 ——
+    # 但需要一个占位以通过 supported_codecs 检查
+    "av1": None,
+}
 
 EXTRACT_TIMEOUT = 600.0
 """长流转封装可能耗时；给足预算但不无限等。"""

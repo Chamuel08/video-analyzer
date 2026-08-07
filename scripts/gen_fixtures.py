@@ -342,11 +342,164 @@ def gen_hevc(out: Path) -> None:
     log("hevc_corrupt_bitflip.h265", p)
 
 
+# --------------------------------------------------------- AV1 (v0.3)
+
+# SVT-AV1 的 keyint 单位是帧；scd=0 关场景切换检测以保证 GOP 结构可预期
+AV1_BASE = "keyint=15:scd=0"
+
+# 本机只有 libsvtav1（无 libaom-av1 编码器）。这不影响 fixture 用途 ——
+# 逐块数据由 libaom inspect 解码侧产出，与编码器无关。
+AV1_ENCODER = "libsvtav1"
+
+
+def encode_av1(
+    out: Path,
+    *,
+    size: str = "320x240",
+    frames: int = 30,
+    params: str | None = None,
+    pix_fmt: str = "yuv420p",
+    preset: int = 8,
+) -> None:
+    """用 testsrc2 合成源编码一条 AV1 流。
+
+    preset 8 是速度与码流特征的折中 —— 太快（preset 12+）会关掉
+    许多编码工具，对照流就区分不出来了。
+    """
+    ffmpeg(
+        "-f", "lavfi", "-i", SRC.format(size=size),
+        "-frames:v", str(frames), "-c:v", AV1_ENCODER,
+        "-preset", str(preset), "-pix_fmt", pix_fmt,
+        "-svtav1-params", params or AV1_BASE,
+        str(out),
+    )
+
+
+def gen_av1(out: Path) -> None:
+    """AV1 基础流、容器变体与工具对照流（v0.3）。"""
+    print("AV1 流：")
+
+    # IVF 是 libaom inspect 唯一接受的输入（research §2），故作为基础格式
+    ivf = out / "av1_basic.ivf"
+    encode_av1(ivf)
+    log("av1_basic.ivf", ivf)
+
+    # 裸 OBU 流 —— 对应 ElementaryStream 契约的产出形态
+    obu = out / "av1_basic.obu"
+    ffmpeg("-i", str(ivf), "-c:v", "copy", "-f", "obu", str(obu))
+    log("av1_basic.obu", obu)
+
+    for ext in ("mp4", "webm", "mkv"):
+        dst = out / f"av1_basic.{ext}"
+        ffmpeg("-i", str(ivf), "-c:v", "copy", str(dst))
+        log(f"av1_basic.{ext}", dst)
+
+    # 对照流：六组（SC-302 判据）。
+    #
+    # **只用实测能改变序列头的开关**。SVT-AV1 会忽略许多
+    # `enable-*` 参数（preset 8/4/2 下均实测无效）——
+    # enable-intra-edge-filter / warped-motion / order-hint /
+    # ref-frame-mvs / interintra-comp 改了序列头标志位不变，
+    # 拿它们造对照流是假对照，测不出工具识别的真伪。
+    for name, params in (
+        ("av1_cdef_on", f"{AV1_BASE}:enable-cdef=1"),
+        ("av1_cdef_off", f"{AV1_BASE}:enable-cdef=0"),
+        ("av1_restoration_on", f"{AV1_BASE}:enable-restoration=1"),
+        ("av1_restoration_off", f"{AV1_BASE}:enable-restoration=0"),
+        # superres：需 mode=2（固定分母）才生效，mode=1 实测无效
+        ("av1_superres_on", f"{AV1_BASE}:superres-mode=2:superres-denom=16"),
+        ("av1_multi_tile", f"{AV1_BASE}:tile-columns=1"),
+    ):
+        dst = out / f"{name}.ivf"
+        encode_av1(dst, params=params)
+        log(f"{name}.ivf", dst)
+
+    # Film Grain —— AV1 特有，合成源上也能标出参数
+    dst = out / "av1_film_grain.ivf"
+    encode_av1(dst, params=f"{AV1_BASE}:film-grain=8")
+    log("av1_film_grain.ivf", dst)
+
+    # 单帧（still picture 路径，可能走 reduced_still_picture_header）
+    dst = out / "av1_single_frame.ivf"
+    encode_av1(dst, frames=1)
+    log("av1_single_frame.ivf", dst)
+
+    # 分辨率切换：两段不同尺寸的 OBU 流拼接 → 两个不同的序列头。
+    # 这是第六组对照，验的是 FR-016 的 varies 判定
+    # （同一工具在流中取值不同时须报 varies 并列出各取值）。
+    parts = []
+    for i, size in enumerate(("320x240", "160x120")):
+        seg_ivf = out / f".av1_seg{i}.ivf"
+        seg_obu = out / f".av1_seg{i}.obu"
+        encode_av1(seg_ivf, size=size, frames=10)
+        ffmpeg("-i", str(seg_ivf), "-c:v", "copy", "-f", "obu", str(seg_obu))
+        parts.append(seg_obu.read_bytes())
+        seg_ivf.unlink()
+        seg_obu.unlink()
+    p = out / "av1_res_change.obu"
+    p.write_bytes(b"".join(parts))
+    log("av1_res_change.obu", p)
+
+    # 10bit（seq_profile 与 color_config 分支）
+    dst = out / "av1_10bit.ivf"
+    encode_av1(dst, pix_fmt="yuv420p10le")
+    log("av1_10bit.ivf", dst)
+
+    # 坏流：语法层必须不崩溃（章程 I.2）。
+    # **用裸 OBU 而非 IVF** —— parse_stream 见到 IVF 签名会直接拒收，
+    # 那样测的是容器拦截，压不到坏 OBU 的解析路径。
+    data = obu.read_bytes()
+    p = out / "av1_corrupt_truncated.obu"
+    p.write_bytes(data[: int(len(data) * 0.6)])
+    log("av1_corrupt_truncated.obu", p)
+
+    rng = random.Random(CORRUPT_SEED)
+    buf = bytearray(data)
+    for _ in range(40):
+        # 跳过头两个 OBU（时间分隔符 + 序列头），只翻帧数据的位 ——
+        # 翻坏序列头会让整条流无法解析，测不到帧层的健壮性
+        pos = rng.randrange(64, len(buf))
+        buf[pos] ^= 1 << rng.randrange(8)
+    p = out / "av1_corrupt_bitflip.obu"
+    p.write_bytes(bytes(buf))
+    log("av1_corrupt_bitflip.obu", p)
+
+    # 无序列头：解析器须报缺参数集而非崩溃。
+    # 必须剔除**全部**序列头 —— 30 帧流中途会重复一个，
+    # 单纯从头部截断会留下后面那个（实测截到偏移 15 仍解出 1 个）。
+    p = out / "av1_corrupt_no_seqhdr.obu"
+    p.write_bytes(_strip_sequence_headers(obu.read_bytes()))
+    log("av1_corrupt_no_seqhdr.obu", p)
+
+
+def _strip_sequence_headers(data: bytes) -> bytes:
+    """删掉流中所有 Sequence Header OBU，其余原样保留。
+
+    直接用 syntax 层的扫描器切分 —— 这是脚本，不受章程的分层约束，
+    且能保证「删掉的正是解析器认得的那些 OBU」。
+    """
+    import sys
+
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
+    from video_analyzer.syntax.av1.obu_scanner import (  # noqa: PLC0415
+        OBU_SEQUENCE_HEADER,
+        scan_obus,
+    )
+
+    keep = [
+        data[o.offset : o.offset + o.total_size]
+        for o in scan_obus(data)
+        if o.obu_type != OBU_SEQUENCE_HEADER
+    ]
+    return b"".join(keep)
+
+
 GROUPS = {
     "basic": gen_basic,
     "tools": gen_tools,
     "edge": gen_edge_and_corrupt,
     "hevc": gen_hevc,
+    "av1": gen_av1,
     "large": gen_large,
 }
 
@@ -369,7 +522,7 @@ def main() -> int:
     out: Path = args.out
     out.mkdir(parents=True, exist_ok=True)
 
-    groups = args.only or ["basic", "tools", "edge", "hevc"]
+    groups = args.only or ["basic", "tools", "edge", "hevc", "av1"]
     if args.large and "large" not in groups:
         groups.append("large")
 

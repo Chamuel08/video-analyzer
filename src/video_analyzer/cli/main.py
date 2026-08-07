@@ -181,8 +181,10 @@ def cmd_extract(args: argparse.Namespace) -> int:
     except UnsupportedInput as exc:
         raise _CliExit(exc.message_zh, EXIT_UNSUPPORTED) from exc
 
-    nals = scan(es.read_bytes())
-    au_count = len(set(n.au_index for n in assign_access_units(nals, {})))
+    nals = scan(es.read_bytes(), codec=es.codec)
+    au_count = len(
+        set(n.au_index for n in assign_access_units(nals, {}, codec=es.codec))
+    )
 
     if args.json:
         json.dump(
@@ -224,7 +226,7 @@ def _load_parsed_stream(args: argparse.Namespace):
     from pathlib import Path
 
     from video_analyzer.demux.ffmpeg_demux import UnsupportedInput, extract_es
-    from video_analyzer.syntax.h264.parser import parse_stream
+    from video_analyzer.syntax import registry as syntax_registry
 
     source, track = _resolve_input(args)
     tmp = Path(tempfile.mkdtemp(prefix="va_")) / f"es.{track.codec}"
@@ -232,15 +234,17 @@ def _load_parsed_stream(args: argparse.Namespace):
         es = extract_es(source, track, out_path=tmp)
     except UnsupportedInput as exc:
         raise _CliExit(exc.message_zh, EXIT_UNSUPPORTED) from exc
-    return source, track, es, parse_stream(es.read_bytes())
+    # 走 registry 分派 —— CLI 不应知道具体标准（同 core/ 的做法）
+    backend = syntax_registry.get(track.codec)
+    return source, track, es, backend.parse_stream(es.read_bytes())
 
 
 def cmd_tools(args: argparse.Namespace) -> int:
     """输出编码工具清单（US3、FR-014–017）。"""
-    from video_analyzer.syntax.h264.tools import analyze_tools
+    from video_analyzer.syntax import registry as syntax_registry
 
-    _, _, _, result = _load_parsed_stream(args)
-    tool_set = analyze_tools(result)
+    _, track, _, result = _load_parsed_stream(args)
+    tool_set = syntax_registry.get(track.codec).analyze_tools(result)
 
     if not tool_set.tools:
         raise _CliExit("未能解析出任何参数集，无法识别编码工具", EXIT_UNSUPPORTED)

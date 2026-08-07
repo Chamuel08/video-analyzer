@@ -10,14 +10,14 @@
 from __future__ import annotations
 
 from collections import Counter
-from dataclasses import dataclass
 
 from video_analyzer.models.enums import SourceKind, ToolCategory, ToolState
-from video_analyzer.models.tools import (
-    CodingToolReport,
-    CodingToolSet,
-    ToolEvidence,
-    ToolVariation,
+from video_analyzer.models.tools import CodingToolReport, CodingToolSet, ToolEvidence
+from video_analyzer.syntax.tools_common import (
+    Observation as _Observation,
+    build_tool as _build,
+    dedup_observations as _dedup,
+    flag_state as _flag_state,
 )
 from video_analyzer.syntax.h264.activation import ParameterSetStore
 from video_analyzer.syntax.h264.parser import ParseResult
@@ -26,15 +26,6 @@ from video_analyzer.syntax.h264.sps import Sps
 
 WEIGHTED_BIPRED_NAMES = {0: "无", 1: "显式", 2: "隐式"}
 DEBLOCK_IDC_NAMES = {0: "全部启用", 1: "禁用", 2: "跨切片边界禁用"}
-
-
-@dataclass
-class _Observation:
-    """某工具在某个参数集/slice 中的一次观测。"""
-
-    value_display: str
-    scope: str
-    evidence: ToolEvidence
 
 
 def _evidence_from_sps(
@@ -63,71 +54,6 @@ def _evidence_from_pps(
         ps_version=key[1],
         bit_offset=node.bit_offset if node else None,
     )
-
-
-def _build(
-    tool_id: str,
-    name_zh: str,
-    name_std: str,
-    category: ToolCategory,
-    observations: list[_Observation],
-    *,
-    enabled_when: str | None = None,
-    frame_counts: dict[str, int] | None = None,
-) -> CodingToolReport | None:
-    """从观测列表构造工具项，自动判定 enabled/disabled/varies。"""
-    if not observations:
-        return None
-
-    distinct = {o.value_display for o in observations}
-    if len(distinct) > 1:
-        # FR-016：取值不一致 → varies + 列出各取值
-        by_value: dict[str, list[_Observation]] = {}
-        for o in observations:
-            by_value.setdefault(o.value_display, []).append(o)
-        variations = tuple(
-            ToolVariation(
-                value_display=value,
-                scope="、".join(sorted({o.scope for o in obs})),
-                frame_count=(frame_counts or {}).get(value),
-                evidence=tuple(o.evidence for o in obs),
-            )
-            for value, obs in sorted(by_value.items())
-        )
-        return CodingToolReport(
-            tool_id=tool_id,
-            name_zh=name_zh,
-            name_std=name_std,
-            category=category,
-            state=ToolState.VARIES,
-            value_display="变化",
-            evidence=tuple(o.evidence for o in observations),
-            variations=variations,
-            source=SourceKind.INTERNAL,
-        )
-
-    value = observations[0].value_display
-    if enabled_when is None:
-        state = ToolState.NOT_APPLICABLE
-    elif value == enabled_when:
-        state = ToolState.ENABLED
-    else:
-        state = ToolState.DISABLED
-
-    return CodingToolReport(
-        tool_id=tool_id,
-        name_zh=name_zh,
-        name_std=name_std,
-        category=category,
-        state=state,
-        value_display=value,
-        evidence=tuple(o.evidence for o in observations),
-        source=SourceKind.INTERNAL,
-    )
-
-
-def _flag_state(value: int) -> str:
-    return "是" if value else "否"
 
 
 def analyze_tools(result: ParseResult) -> CodingToolSet:
@@ -623,14 +549,3 @@ def _slice_tools(result: ParseResult, store: ParameterSetStore) -> list[CodingTo
     )
     return out
 
-
-def _dedup(observations: list[_Observation]) -> list[_Observation]:
-    """同取值只保留首个观测 —— 否则 evidence 会有上千条重复项。"""
-    seen: set[str] = set()
-    out: list[_Observation] = []
-    for o in observations:
-        if o.value_display in seen:
-            continue
-        seen.add(o.value_display)
-        out.append(o)
-    return out

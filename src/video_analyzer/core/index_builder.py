@@ -146,7 +146,7 @@ def build_index_iter(
     parse_result = backend.parse_stream(data, slice_headers=not light)
 
     if light:
-        yield from _build_light(es, parse_result, cancel=cancel)
+        yield from _build_light(es, parse_result, backend, cancel=cancel)
         return
 
     slices_by_au = parse_result.slices_by_au()
@@ -168,11 +168,9 @@ def build_index_iter(
         sps = parse_result.store.sps_versions.get(first.sps_key)
         pps = parse_result.store.pps_versions.get(first.pps_key)
 
-        # IRAP 判定：H.264 是 type==5，HEVC 是 16–23（BLA/IDR/CRA）
-        is_idr = (
-            16 <= first.nal_type <= 23 if es.codec == "hevc"
-            else first.nal_type == 5
-        )
+        # IRAP 判定走 registry —— 判定依据因标准而异（H.264 看 nal_type==5、
+        # HEVC 看 16–23、AV1 看 frame_type），属语法层知识
+        is_idr = backend.is_irap(nal_type=first.nal_type, header=header)
         if is_idr:
             # PocState 用 reset_at_idr，HevcPocState 用 reset
             reset = getattr(poc_state, "reset_at_idr", None) or poc_state.reset
@@ -245,6 +243,7 @@ def build_index_iter(
 def _build_light(
     es: ElementaryStream,
     parse_result: Any,
+    backend: Any,
     *,
     cancel: CancelToken | None,
 ) -> Iterator[IndexProgress | StreamIndex]:
@@ -265,10 +264,11 @@ def _build_light(
 
         au_slices = by_au[au]
         first = au_slices[0]
-        # IRAP 判定：H.264 是 type==5，HEVC 是 16–23（BLA/IDR/CRA）
-        is_idr = (
-            16 <= first.nal_type <= 23 if es.codec == "hevc"
-            else first.nal_type == 5
+        # IRAP 判定走 registry（同 _build_full）。
+        # LightSlice 无 header 属性 —— 轻量模式本就拿不到帧类型，
+        # 传 None 让各标准自行处理（H.264/HEVC 只看 nal_type，不用 header）
+        is_idr = backend.is_irap(
+            nal_type=first.nal_type, header=getattr(first, "header", None)
         )
 
         entries.append(

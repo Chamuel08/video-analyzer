@@ -8,7 +8,13 @@ from __future__ import annotations
 
 from pathlib import Path
 
-_BSF_BY_CODEC = {"h264": "h264_mp4toannexb", "hevc": "hevc_mp4toannexb"}
+_BSF_BY_CODEC = {
+    "h264": "h264_mp4toannexb",
+    "hevc": "hevc_mp4toannexb",
+    # AV1 的 OBU 在容器里已是标准形式，无需 bsf 转换 ——
+    # 但需要一个占位以通过 supported_codecs 检查
+    "av1": None,
+}
 
 
 class ExtractError(Exception):
@@ -51,7 +57,12 @@ def extract_annexb(
         if stream is None:
             raise ExtractError(f"输入中不存在轨道 {track_index}")
 
-        bsf = BitStreamFilterContext(bsf_name, in_stream=stream)
+        # AV1 的 OBU 在容器里已是标准形式 —— 直接写包，无需 bsf
+        bsf = (
+            BitStreamFilterContext(bsf_name, in_stream=stream)
+            if bsf_name
+            else None
+        )
         out_path.parent.mkdir(parents=True, exist_ok=True)
 
         with out_path.open("wb") as f:
@@ -61,8 +72,11 @@ def extract_annexb(
                 # demux 末尾会产出无时间戳的 flush 包
                 if packet.pts is None and packet.dts is None:
                     continue
-                for filtered in bsf.filter(packet):
-                    f.write(bytes(filtered))
+                if bsf is None:
+                    f.write(bytes(packet))
+                else:
+                    for filtered in bsf.filter(packet):
+                        f.write(bytes(filtered))
     except ExtractError:
         raise
     except Exception as exc:  # noqa: BLE001

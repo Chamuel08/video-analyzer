@@ -263,6 +263,27 @@ class AnalysisSession:
             self._blocks_provider = Libde265BlockDataProvider(self.es.data_path)
             return self._blocks_provider
 
+        if codec == "av1":
+            from video_analyzer.adapters.libaom.blockdata import (
+                LibaomBlockDataProvider,
+                available as libaom_available,
+            )
+
+            if not libaom_available():
+                return None
+            # OBU→IVF 封装需要尺寸 —— 从序列头取（章程 I.1：不猜）
+            width = height = None
+            if self.index and self.index.parse_result:
+                headers = getattr(
+                    self.index.parse_result, "sequence_headers", None
+                )
+                if headers:
+                    width, height = headers[0].width, headers[0].height
+            self._blocks_provider = LibaomBlockDataProvider(
+                self.es.data_path, width=width, height=height
+            )
+            return self._blocks_provider
+
         from video_analyzer.adapters.ffmpeg.blockdata import (
             FfmpegBlockDataProvider,
             pyav_available,

@@ -64,6 +64,44 @@ def extract_es(
         # 使所有偏移量与原文件对齐（章程 I.3）
         out_path.write_bytes(source.path.read_bytes())
         timestamps = StreamTimestamps.unavailable("裸流无容器时间戳")
+    elif source.container is ContainerKind.IVF:
+        # IVF 自己解 —— 格式极简（32B 文件头 + 每帧 12B 头），
+        # 少一次子进程，且 PTS 可直接从帧头取
+        from video_analyzer.demux.ivf import extract_obu_stream, iter_frames
+
+        raw = source.path.read_bytes()
+        obu_data, ivf_warnings = extract_obu_stream(raw)
+        out_path.write_bytes(obu_data)
+        for msg in ivf_warnings:
+            issues.append(
+                AnalysisIssue(
+                    severity=Severity.WARNING,
+                    code="INPUT_IVF_ANOMALY",
+                    message_zh=msg,
+                )
+            )
+        pts_list = [pts for pts, _payload in iter_frames(raw)]
+        if pts_list:
+            from fractions import Fraction
+
+            from video_analyzer.demux.ivf import parse_header
+
+            hdr = parse_header(raw)
+            # IVF 帧头的 PTS 以文件头声明的帧率为单位 → time_base = den/num
+            time_base = (
+                Fraction(hdr.frame_rate_den, hdr.frame_rate_num)
+                if hdr.frame_rate_num
+                else None
+            )
+            timestamps = StreamTimestamps(
+                availability=AvailabilityState.AVAILABLE,
+                pts_list=tuple(pts_list),
+                dts_list=None,  # IVF 只有一个时间戳字段，无独立 DTS（不猜）
+                time_base=time_base,
+                reason_zh="",
+            )
+        else:
+            timestamps = StreamTimestamps.unavailable("IVF 未取到帧时间戳")
     else:
         try:
             extract_annexb(
@@ -84,7 +122,10 @@ def extract_es(
 
     return ElementaryStream(
         codec=track.codec,
-        format="annexb",
+        # AV1 的 ES 是 OBU 流，不是 Annex-B。契约的 format 枚举
+        # （stream-analysis.v1.schema.json）v0.1 已预留 "obu" 这个取值。
+        # 硬编码 "annexb" 会让 AV1 的 ES 契约描述与实际字节格式不符。
+        format="obu" if track.codec == "av1" else "annexb",
         data_path=out_path,
         size_bytes=out_path.stat().st_size,
         timestamps=timestamps,
