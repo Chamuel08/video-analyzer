@@ -56,6 +56,13 @@ class Capability(str, Enum):
     HEVC_BLOCK_QP = "hevc_block_qp"
     """HEVC 逐块 QP。需**打过补丁**的 libde265（见 v0.2 research §4）。"""
 
+    AV1_BLOCKS = "av1_blocks"
+    """AV1 逐块信息（blockSize/mode/MV/delta_q 等）。需 libaom 的 inspect。
+
+    缺它时 AV1 的语法层、工具识别、像素解码照常可用 —— 只有逐块叠加
+    与 CSV 导出不可用（章程 IV.2）。
+    """
+
 
 CAPABILITY_LABELS_ZH: dict[Capability, str] = {
     Capability.SYNTAX: "语法层分析",
@@ -65,6 +72,7 @@ CAPABILITY_LABELS_ZH: dict[Capability, str] = {
     Capability.BLOCK_QP: "H.264 逐块 QP",
     Capability.HEVC_BLOCKS: "HEVC 逐块信息",
     Capability.HEVC_BLOCK_QP: "HEVC 逐块 QP",
+    Capability.AV1_BLOCKS: "AV1 逐块信息",
 }
 
 
@@ -216,6 +224,61 @@ def _probe_libde265() -> ToolInfo:
     )
 
 
+def _probe_libaom_inspect() -> ToolInfo:
+    """探测 libaom 的 inspect（AV1 逐块分析用）。
+
+    与 libde265 不同，这是**子进程**形态，故只验可执行性而非加载库。
+
+    **不报版本**：inspect 没有 `--version`，版本信息在解码输出的
+    `configString` 字段里 —— 那要真解一个流才拿得到，探测阶段不该做。
+    如实留 None 而非猜（章程 I.1）。
+    """
+    from video_analyzer.adapters.libaom import blockdata
+
+    try:
+        path = blockdata.find_inspect()
+    except blockdata.InspectUnavailable as exc:
+        return ToolInfo(
+            name="libaom-inspect",
+            path=None,
+            version=None,
+            availability=Availability.TOOL_MISSING,
+            detail_zh=exc.message_zh,
+        )
+
+    # 确认能真正启动 —— 文件存在且有执行位仍可能因架构不符而跑不起来
+    try:
+        proc = subprocess.run(
+            [str(path)], capture_output=True, text=True, timeout=10, check=False
+        )
+    except (OSError, subprocess.SubprocessError) as exc:
+        return ToolInfo(
+            name="libaom-inspect",
+            path=str(path),
+            version=None,
+            availability=Availability.PROBE_FAILED,
+            detail_zh=f"无法启动 inspect：{exc}",
+        )
+
+    # 无参数调用会打用法说明并以非零码退出 —— 那正是「能跑」的证据
+    if "Usage" not in (proc.stdout + proc.stderr):
+        return ToolInfo(
+            name="libaom-inspect",
+            path=str(path),
+            version=None,
+            availability=Availability.PROBE_FAILED,
+            detail_zh="inspect 未输出预期的用法说明，可能不是 libaom 的 inspect",
+        )
+
+    return ToolInfo(
+        name="libaom-inspect",
+        path=str(path),
+        version=None,
+        availability=Availability.AVAILABLE,
+        detail_zh="版本需解码时从 configString 取，探测阶段不可得",
+    )
+
+
 def _probe_ffmpeg_tool(name: str) -> ToolInfo:
     path = shutil.which(name)
     if path is None:
@@ -252,6 +315,7 @@ def probe() -> Registry:
     tools = {name: _probe_ffmpeg_tool(name) for name in ("ffmpeg", "ffprobe")}
     tools["pyav"] = _probe_pyav()
     tools["libde265"] = _probe_libde265()
+    tools["libaom-inspect"] = _probe_libaom_inspect()
 
     caps: dict[Capability, CapabilityStatus] = {
         # 语法层是自研实现，恒可用 —— 这正是章程 II 分层的收益
@@ -348,5 +412,24 @@ def probe() -> Registry:
                 provider=None,
                 reason_zh=de265.detail_zh or "库未打 QP 导出补丁",
             )
+
+    # AV1 逐块能力：libaom 的 inspect（子进程形态，与 libde265 的 C API 不同）。
+    # 同样独立于 ffmpeg —— 缺 inspect 时 AV1 的语法层与工具识别照常可用
+    aom = tools["libaom-inspect"]
+    caps[Capability.AV1_BLOCKS] = (
+        CapabilityStatus(
+            capability=Capability.AV1_BLOCKS,
+            availability=Availability.AVAILABLE,
+            # inspect 无 --version，故 provider 不带版本号（不猜）
+            provider="libaom inspect",
+        )
+        if aom.ok
+        else CapabilityStatus(
+            capability=Capability.AV1_BLOCKS,
+            availability=aom.availability,
+            provider=None,
+            reason_zh=aom.detail_zh,
+        )
+    )
 
     return Registry(tools=tools, capabilities=caps)

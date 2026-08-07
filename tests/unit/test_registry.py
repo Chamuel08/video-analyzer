@@ -149,3 +149,73 @@ def test_decode_available_without_pyav(monkeypatch):
     reg = probe()
     assert reg.has(Capability.DECODE)
     assert reg.has(Capability.DEMUX)
+
+
+# ============================================ libaom inspect（AV1 逐块）
+
+
+def test_libaom_probed_as_separate_tool():
+    """libaom 的 inspect 须单独探测并出现在 doctor 清单里。
+
+    这是个真实缺口：v0.3 接入 AV1 逐块分析后，registry 仍只探测
+    ffmpeg/pyav/libde265 —— 用户装没装 libaom、AV1 逐块能不能用，
+    `va doctor` 里完全看不出来，违背章程 IV.2。
+    """
+    reg = probe()
+    assert "libaom-inspect" in reg.tools
+
+
+def test_av1_blocks_capability_exists():
+    reg = probe()
+    assert Capability.AV1_BLOCKS in reg.capabilities
+
+
+def test_libaom_reports_no_version_rather_than_guessing():
+    """inspect 无 `--version`，版本须留 None 而非编一个（章程 I.1）。
+
+    版本信息在解码输出的 configString 里，探测阶段拿不到 ——
+    如实留空，并在 detail 里说明原因。
+    """
+    reg = probe()
+    tool = reg.tools["libaom-inspect"]
+    if not tool.ok:
+        pytest.skip("本机未构建 inspect")
+    assert tool.version is None
+    assert "configString" in tool.detail_zh
+
+
+def test_missing_inspect_degrades_only_av1_blocks(monkeypatch):
+    """缺 inspect 时只有 AV1 逐块不可用，其余能力不受牵连（章程 IV.2）。"""
+    from video_analyzer.adapters.libaom import blockdata
+
+    def _missing(path=None):
+        raise blockdata.InspectUnavailable(
+            "未找到 libaom 的 inspect（运行 scripts/build_libaom.sh 构建）"
+        )
+
+    monkeypatch.setattr(blockdata, "find_inspect", _missing)
+
+    reg = probe()
+    assert not reg.tools["libaom-inspect"].ok
+    assert reg.tools["libaom-inspect"].availability is Availability.TOOL_MISSING
+    assert not reg.has(Capability.AV1_BLOCKS)
+    # 缺失原因须给出可操作的指引
+    assert "build_libaom" in reg.status(Capability.AV1_BLOCKS).reason_zh
+    # AV1 的语法层与工具识别不依赖 inspect
+    assert reg.has(Capability.SYNTAX)
+
+
+def test_non_inspect_executable_is_probe_failed(monkeypatch, tmp_path):
+    """路径指向的不是 inspect 时，须报 probe_failed 而非谎称可用。"""
+    fake = tmp_path / "inspect"
+    fake.write_text("#!/bin/sh\necho wrong tool\n")
+    fake.chmod(0o755)
+
+    from video_analyzer.adapters.libaom import blockdata
+
+    monkeypatch.setattr(blockdata, "find_inspect", lambda path=None: fake)
+
+    reg = probe()
+    tool = reg.tools["libaom-inspect"]
+    assert tool.availability is Availability.PROBE_FAILED
+    assert not reg.has(Capability.AV1_BLOCKS)

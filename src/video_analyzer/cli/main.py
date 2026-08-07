@@ -58,11 +58,14 @@ def cmd_doctor(args: argparse.Namespace) -> int:
         sys.stdout.write("\n")
     else:
         print("外部工具检查:")
+        # 列宽按实际工具名算 —— 原先硬编码 9，"libaom-inspect"（14 字符）
+        # 会把整列撑歪
+        name_w = max((len(t.name) for t in reg.tools.values()), default=9)
         for t in reg.tools.values():
             mark = "✓" if t.ok else "✗"
             ver = t.version or "-"
             where = t.path or t.detail_zh
-            print(f"  {t.name:9} {mark}  {ver:12} {where}")
+            print(f"  {t.name:{name_w}} {mark}  {ver:12} {where}")
 
         print("\n能力可用性:")
         for s in reg.capabilities.values():
