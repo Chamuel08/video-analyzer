@@ -32,6 +32,9 @@ blocks = [
 dev = [
     "pytest>=8.0,<9",
     "pytest-qt>=4.4,<5",
+    # 挂起必须变成失败。GUI 测试的 qtbot.waitUntil 自带 timeout，
+    # 但事件循环本身被堵住时那个 timeout 也出不来 —— 只有进程级超时兜得住。
+    "pytest-timeout>=2.3,<3",
     "jsonschema>=4.21,<5",
     "psutil>=5.9,<8",
     "av>=13,<16",
@@ -49,5 +52,15 @@ markers = [
     "large: 大流性能测试，需先运行 gen_fixtures.py --large",
     "needs_ffmpeg: 需要 PATH 中存在 ffmpeg/ffprobe",
     "needs_gui: 需要 PySide6 与显示环境",
+    "serial: 量挂钟延迟，须独占机器；全套跑时自动 skip，用 --serial 单独跑",
 ]
 filterwarnings = ["error::DeprecationWarning:video_analyzer.*"]
+
+# 单测试 300s 上限。目的是**兜住挂起**，不是卡性能 —— 性能有各自的
+# 断言（SC-002/009/010）。定这个数的依据：最重的测试
+# `test_memory_bounded_over_500_frames` 要解 500 帧 1080p，单独跑 7.2s，
+# 全套并发下慢一个量级（60s 曾把它误杀）。
+#
+# 超时的测试会被判失败并打印全部线程栈，挂起从此是可诊断的失败。
+timeout = 300
+timeout_method = "thread"

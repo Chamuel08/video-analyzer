@@ -719,4 +719,7 @@ class MainWindow(QMainWindow):
     def closeEvent(self, event) -> None:
         self.runner.cancel_current()
         self.runner.wait(2000)
+        # 窗口关闭后 worker 的信号已无人接收，runner 的记账不会再被销账。
+        # 在此明确清账，避免残余使 busy 恒真。
+        self.runner.clear()
         super().closeEvent(event)

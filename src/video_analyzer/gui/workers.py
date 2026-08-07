@@ -6,6 +6,7 @@ UI 线程不做重活：索引、解码、逐块提取都走 QThreadPool。
 
 from __future__ import annotations
 
+from threading import Lock
 from typing import Any, Callable, Iterator
 
 from PySide6.QtCore import QObject, QRunnable, QThreadPool, Signal, Slot
@@ -114,24 +115,70 @@ def _message_of(exc: Exception) -> str:
 
 
 class TaskRunner:
-    """任务调度器。持有当前任务以便取消。"""
+    """任务调度器。跟踪所有未完成任务以便取消与忙闲判定。
+
+    **为何不用 QThreadPool.activeThreadCount()**：它只数「当前正在跑」的
+    线程，已排队未启动的任务不计入。而本仓库存在链式提交
+    （解码完成 → 预取逐块），于是有个时间窗：前一个任务已结束、
+    后一个还在队列里，`activeThreadCount()` 为 0 但活儿没干完。
+
+    调用方（尤其测试的 `waitUntil(not busy)`）会把那一瞬当作全部完成，
+    或反过来永远等不到一个「真空档」。故改为自己记账：
+    submit 时登记，任务终结（finished/failed/cancelled）时销账。
+    """
 
     def __init__(self, max_threads: int = 2) -> None:
         self._pool = QThreadPool()
         self._pool.setMaxThreadCount(max_threads)
-        self._current: Worker | IterWorker | None = None
+        self._pending: set[Worker | IterWorker] = set()
+        self._lock = Lock()
 
     def submit(self, worker: Worker | IterWorker) -> None:
-        self._current = worker
+        with self._lock:
+            self._pending.add(worker)
+
+        # 销账必须晚于主线程处理完 finished/failed/cancelled ——
+        # 否则又出现一个假空档：worker 线程已算完并销账，但主线程尚未
+        # 跑槽函数，链式提交的下一个任务还没登记，busy 短暂为假。
+        # 这些信号是跨线程的 AutoConnection，槽在主线程执行，
+        # 连接顺序即执行顺序，故此处连的销账槽跑在业务槽之后。
+        for sig in (
+            worker.signals.finished,
+            worker.signals.failed,
+            worker.signals.cancelled,
+        ):
+            sig.connect(lambda *_, w=worker: self._retire(w))
+
         self._pool.start(worker)
 
+    def _retire(self, worker: Worker | IterWorker) -> None:
+        with self._lock:
+            self._pending.discard(worker)
+
+    def clear(self) -> None:
+        """丢弃全部记账。
+
+        窗口关闭时调用：那之后 signals 的 QObject 被 Qt 回收，
+        销账槽不会再执行，记账会永久留有残余。窗口析构有明确时机，
+        由调用方在那里清账，比在 runner 内猜信号是否还会到达可靠。
+        """
+        with self._lock:
+            self._pending.clear()
+
     def cancel_current(self) -> None:
-        if self._current is not None:
-            self._current.cancel()
+        """取消所有未完成任务。
+
+        原先只记最后一个 worker，池有 2 个线程时取消不到前一个。
+        """
+        with self._lock:
+            pending = list(self._pending)
+        for worker in pending:
+            worker.cancel()
 
     @property
     def busy(self) -> bool:
-        return self._pool.activeThreadCount() > 0
+        with self._lock:
+            return bool(self._pending)
 
     def wait(self, timeout_ms: int = 5000) -> bool:
         return self._pool.waitForDone(timeout_ms)

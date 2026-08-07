@@ -54,10 +54,33 @@ def fixture_path(fixture_dir: Path):
     return _get
 
 
+def pytest_addoption(parser):
+    parser.addoption(
+        "--serial",
+        action="store_true",
+        default=False,
+        help="跑 serial 标记的挂钟延迟测试（须独占机器，见 pytest_collection_modifyitems）",
+    )
+
+
 def pytest_collection_modifyitems(config, items):
-    """为带 needs_ffmpeg / needs_gui 标记的测试自动加 skip 条件。"""
+    """为带 needs_ffmpeg / needs_gui / serial 标记的测试自动加 skip 条件。"""
     has_ffmpeg = shutil.which("ffmpeg") is not None and shutil.which("ffprobe") is not None
     skip_ffmpeg = pytest.mark.skip(reason="PATH 中无 ffmpeg/ffprobe")
+
+    # serial：量的是挂钟延迟（如 SC-002 的 2s 跳转预算），与机器负载强相关。
+    # 与其他 600+ 个测试同进程跑时，CPU 被抢占会让实测值涨一个量级
+    # （实测 0.47s → 7.4s）而误报退化。
+    #
+    # 阈值刻意不放宽 —— 那会让验收标准形同失效。改为默认 skip，
+    # 用 `pytest --serial -m serial` 在空闲机器上单独跑。
+    skip_serial = pytest.mark.skip(
+        reason="挂钟延迟测试须独占机器：用 pytest --serial -m serial 单独跑"
+    )
+    run_serial = config.getoption("--serial")
+
     for item in items:
         if "needs_ffmpeg" in item.keywords and not has_ffmpeg:
             item.add_marker(skip_ffmpeg)
+        if "serial" in item.keywords and not run_serial:
+            item.add_marker(skip_serial)
