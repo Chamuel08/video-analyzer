@@ -55,7 +55,24 @@ def test_syntax_tree_populated(loaded):
 
 
 def test_tools_panel_populated(loaded):
-    assert loaded.tools.tree.topLevelItemCount() >= 20
+    """工具面板须有内容。
+
+    数实际工具项而非顶层节点数 —— 面板在项数多时按类别分组
+    （SC-405），那时顶层是 7 个类别节点而非 20+ 个工具。
+    原断言 `topLevelItemCount() >= 20` 绑定了平铺结构这个实现细节。
+    """
+    from PySide6.QtCore import Qt
+
+    tree = loaded.tools.tree
+    count = 0
+    for i in range(tree.topLevelItemCount()):
+        top = tree.topLevelItem(i)
+        if top.data(0, Qt.ItemDataRole.UserRole) is not None:
+            count += 1  # 平铺形态
+        for j in range(top.childCount()):
+            if top.child(j).data(0, Qt.ItemDataRole.UserRole) is not None:
+                count += 1  # 分组形态
+    assert count >= 20, f"只有 {count} 项工具"
 
 
 def test_status_bar_shows_frame_info(loaded):
