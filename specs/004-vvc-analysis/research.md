@@ -13,12 +13,15 @@
 
 | plan 的待验证项 | 结论 |
 |---|---|
-| VTM 可构建性（`K0149_BLOCK_STATISTICS`） | ⏸ 未做 —— 先用 vvenc/vvdec 推进语法层，见 §6 |
-| `BLOCK_STATS_AS_CSV` 取舍 | ⏸ 依赖 VTM |
-| VTM 解码速度 | ⏸ 依赖 VTM |
-| trace 能否只针对指定帧 | ⏸ 依赖 VTM |
+| VTM 可构建性（`K0149_BLOCK_STATISTICS`） | ✅ 构建一次成功，但**该宏默认已是 1**，真正要开的是 `ENABLE_TRACING`（见 §8） |
+| `BLOCK_STATS_AS_CSV` 取舍 | ✅ 默认 0（YUView 兼容格式），保持默认；见 §8.3 |
+| VTM 解码速度 | ✅ 320x240/10 帧：基线 59ms、带统计 89ms（+51%）；见 §8.4 |
+| trace 能否只针对指定帧 | ✅ `--TraceRule` 支持 `poc>=N` 等条件；见 §8.2 |
 | **APS 与图像的关联方式** | ✅ trace_headers 可见完整关联链，见 §4 |
-| VTMBMS 作为统一中间格式 | ⏸ 依赖 VTM |
+| VTMBMS 作为统一中间格式 | ⏸ 暂不采用 —— 理由见 §8.5 |
+
+⚠️ **VTM 的 block statistics 有一处自身缺陷**：遇到 IBC 或 Palette
+编码的 CU 会直接抛异常中断。这是 P6 的主要约束，详见 §8.1。
 
 **额外验证**（plan 未列但影响整条路线）：
 
@@ -164,30 +167,169 @@ MTS 是唯一例外：`--MTS=0` 时 SPS 标志仍为 1，vvenc 另有
 
 ---
 
-## 6. 逐块层（VTM）暂缓的理由
+## 6. 实施顺序：语法层先于逐块层
 
-plan 原定 P0 就构建 VTM，实施时改为**先推进语法层**：
+plan 原定 P0 就构建 VTM，实施时改为**先做语法层（P1–P5），再验 VTM**：
 
-1. VTM 仓库远大于 libaom，构建耗时长，而语法层（P2/P3/P4）
-   占 v0.4 的大部分工作量且**完全不依赖 VTM**
+1. 语法层占 v0.4 的大部分工作量且**完全不依赖 VTM**
 2. vvenc/vvdec 已足够造 fixture 与做交叉验证
-3. 逐块数据只影响 P6/P7（叠加层），可在语法层交付后再接
+3. 逐块数据只影响 P6/P7（叠加层）
 
-VTM 的四项待验证（构建、CSV 开关、解码速度、按帧 trace）
-留待 P6 前完成。plan 的 Performance Goals 已预告
-「本 feature 唯一可能需要放宽 v0.1 阈值的地方」——
-那个判断需要 VTM 实测数据支撑，届时补入本文。
+事后看这个顺序是对的：P1–P5 交付后 VTM 才构建，
+而 VTM 的实测结果（§8）暴露了一个会影响 fixture 设计的约束
+（IBC 会让统计崩溃）—— 若一开始就编 VTM，那个约束会在
+语法层尚未稳定时就搅进来。
 
-**备选**：spec 提过为 FFmpeg vvcdec 补 side data（架构与 v0.1 同构、速度最快）。
-若 VTM 实测速度不可接受，该方案重新进入视野。
+**备选未启用**：spec 提过为 FFmpeg vvcdec 补 side data。
+VTM 的解码速度实测可接受（§8.4），故不需要该方案。
 
 ---
 
-## 7. 对 plan 的修订
+## 8. VTM 与 VTMBMS 逐块数据（P6 的前提，已实测）
 
-1. **P0 拆分**：语法层相关四项已完成，VTM 相关四项移至 P6 前
-2. **新增依赖**：vvenc/vvdec（brew，BSD-3），仅用于 fixture 生成与交叉验证
+VTM 版本：`VVCSoftware_VTM` master（2026-08-08 克隆）。
+
+### 8.1 ⚠️ VTM 自身的缺陷：IBC/Palette 会让 block statistics 崩溃
+
+**这是 P6 最重要的约束。**
+
+`dtrace_blockstatistics.cpp` 的两条写出路径都只覆盖
+`MODE_INTRA` 与 `MODE_INTER`：
+
+```cpp
+switch (pu.cu->predMode) {
+  case MODE_INTRA: ... break;
+  case MODE_INTER: ... break;
+  default: THROW("Invalid prediction mode");   // ← MODE_IBC(2) / MODE_PLT(3)
+}
+```
+
+而 `PredMode` 有四个取值（`TypeDef.h:537`）：`MODE_INTER`=0、
+`MODE_INTRA`=1、**`MODE_IBC`=2、`MODE_PLT`=3**。
+
+实测：默认 vvenc 参数产出的流启用了 IBC，解码到含 IBC 的 CU 时
+`writeAllCodedData` 与 `writeAllData` 都在同一处抛异常，
+统计输出被截断（11126 B 后中断）。
+
+**用 `--IBC=0` 编码的流可完整取数**（47359 数据行、10 帧全解、无 ERROR）。
+
+对 adapter 的要求：
+* 子进程异常退出时降级为 `unavailable` 并说明原因，
+  **不能把截断的输出当完整数据用**（章程 I.1）
+* 错误信息要指向真正的原因（「该流含 IBC/Palette 编码块，
+  VTM 的统计设施不支持」），而非笼统的「解码失败」
+* fixture 需专门造 `--IBC=0` 的版本供逐块测试用
+
+不打补丁绕过：改 VTM 源码会让「用户自备的 VTM」与我们的行为不一致
+（章程 IV.3 的版本适应）。如实报告限制更诚实。
+
+### 8.2 构建与调用
+
+```bash
+git clone --depth 1 https://vcgit.hhi.fraunhofer.de/jvet/VVCSoftware_VTM.git
+cd VVCSoftware_VTM && mkdir build && cd build
+cmake .. -DCMAKE_BUILD_TYPE=Release -DENABLE_TRACING=ON
+make DecoderApp -j8
+```
+
+产物在 `bin/umake/clang-17.0/arm64/release/DecoderApp`（路径含编译器与架构）。
+
+**要开的宏不是 plan 写的那个**：`K0149_BLOCK_STATISTICS` 默认已是 1
+（`TypeDef.h:121`），真正默认关闭的是 **`ENABLE_TRACING`**
+（`TypeDef.h:117`，注释自承「开启后解码慢 15%」）。
+block statistics 依赖 tracing 设施，故必须 `-DENABLE_TRACING=ON`。
+
+调用：
+
+```bash
+DecoderApp -b in.266 -o /dev/null \
+  --TraceFile=stats.txt --TraceRule="D_BLOCK_STATISTICS_CODED:poc>=0"
+```
+
+`--TraceRule` 支持 `poc>=N` / `poc==N` 条件 —— **可按帧取数**，
+消除了 plan 风险表里「必须全流 trace」的担忧。
+
+两条通道（不可同时用，VTM 有 CHECK 断言）：
+* `D_BLOCK_STATISTICS_ALL` —— 全部预测相关数据
+* `D_BLOCK_STATISTICS_CODED` —— 只写实际编码用到的，体积更小
+
+### 8.3 输出格式（与 spec 记载一致）
+
+```
+# VTMBMS Block Statistics
+# Sequence size: [320x 240]
+# Block Statistic Type: PredMode; Integer; [0, 4]
+# Block Statistic Type: Depth; Integer; [0, 7]
+...
+BlockStat: POC 15 @(   0,   0) [ 4x 4] Depth=4
+BlockStat: POC 15 @(   0,   0) [ 4x 4] QT_Depth=4
+BlockStat: POC 15 @(   0,   0) [ 4x 4] QP=29
+```
+
+74 个统计项，含 SC-403 需要的 **QT_Depth / BT_Depth / MT_Depth**
+（QTMT 划分树）与双树的 `*_Chroma` 变体
+（`Depth_Chroma`、`BT_Depth_Chroma`、`MT_Depth_Chroma`）——
+P7 的双树分量切换有数据支撑。
+
+`BLOCK_STATS_AS_CSV` 默认 0，输出上述 YUView 兼容格式。
+**保持默认**：CSV 形式 YUView 不支持，而我们要保留用 YUView
+交叉验证的能力。adapter 仍按 spec 要求识别两种形式
+（按首个数据行的形态自动判定）。
+
+### 8.4 性能：**体积是瓶颈，不是解码速度**
+
+320x240 / 10 帧实测：
+
+| 项 | 耗时 |
+|---|---|
+| 解码（无统计） | 59 ms |
+| 解码 + `D_BLOCK_STATISTICS_CODED` | 89 ms（+51%） |
+
+解码本身够快。但**输出体积按分辨率平方增长**：
+
+| 分辨率 | 每帧统计输出 |
+|---|---|
+| 320x240 | 234 KB |
+| 1080p（推算） | **6.2 MB** |
+| UHD（推算） | **24.6 MB** |
+
+这与 v0.3 的 libaom inspect 是同类问题（AV1 的 UHD 全量 31MB），
+且当时的结论适用：**按需取数而非全量**。VTM 这边的手段是
+`--TraceRule` 的 poc 条件（按帧）—— 但**没有「只取某些统计项」的开关**，
+一帧就是全部 74 项。
+
+故 P6 的实现约束：
+* 按帧调用（`poc==N`），不全流 trace
+* 单帧输出在 UHD 下约 25MB，解析成本需实测（v0.3 的 AV1
+  在 31MB 时解析耗 403ms，超 SC-010 的 200ms 预算）
+* 若 UHD 超预算，按 v0.3 的先例：如实记录并在 spec 显式放宽
+  VVC 的逐块加载指标，不静默降标准
+
+### 8.5 VTMBMS 暂不作为统一中间格式
+
+spec 的待明确项之一。结论：**暂不采用**。
+
+理由：VTMBMS 是纯文本、每个统计项一行，320x240 单帧就 234 KB。
+作为四标准统一的落盘格式意味着 H.264/HEVC/AV1 的逐块数据也要
+经这一层，而它们现有的路径（side data / C API / JSON）都更紧凑。
+统一格式的收益（YUView 可读）不足以抵偿体积与解析成本。
+
+保留的做法：`export/` 若要支持 YUView 交叉验证，
+可作为**导出选项**而非内部中间格式。
+
+## 9. 对 plan 的修订
+
+1. **P0 全部完成**（语法层四项 + VTM 四项）
+2. **新增依赖**：
+   * vvenc/vvdec（brew，BSD-3）—— 仅用于 fixture 生成与交叉验证，不进产品
+   * VTM DecoderApp（自行编译，BSD-3）—— P6 的运行期依赖，
+     按现有模式进 `vendor/` + `scripts/build_vtm.sh`，不打进包
 3. fixture 生成需两步（ffmpeg 合成 YUV → vvenc 编码），
    `gen_fixtures.py` 的 AV1 组是单步，VVC 组需调整
 4. **`-f vvc` 必须显式指定**，否则 trace_headers 不出逐字段 ——
    这条要写进测试代码的注释，否则后人会重踩
+5. **要开的宏是 `ENABLE_TRACING` 而非 `K0149_BLOCK_STATISTICS`**
+   （后者默认已开）—— plan 的 Phase 0 表格该处记载有误
+6. **P6 需要专门的 `--IBC=0` fixture**：VTM 的统计设施遇到 IBC/Palette
+   会抛异常（§8.1），而 vvenc 默认启用 IBC
+7. **VTMBMS 不作为统一中间格式**（§8.5）—— spec 的待明确项已决
