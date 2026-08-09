@@ -21,7 +21,7 @@ from video_analyzer.core.index_builder import (
     build_index_iter,
 )
 from video_analyzer.models.blocks import BlockInfoSet
-from video_analyzer.models.enums import AvailabilityState
+from video_analyzer.models.enums import AvailabilityState, OverlayKind
 from video_analyzer.models.frame import DecodedFrame, FrameIndexEntry
 from video_analyzer.models.stream import ElementaryStream, MediaSource, TrackInfo
 from video_analyzer.models.syntax import NalUnit
@@ -240,6 +240,50 @@ class AnalysisSession:
 
         self._block_cache.put(decode_order, result)
         return result
+
+    def blocks_for_overlay(
+        self, decode_order: int, kind: OverlayKind
+    ) -> BlockInfoSet:
+        """取适合该叠加层的逐块数据。
+
+        多数叠加层用 `blocks()` 即可。两个 VVC 特有的叠加层不同：
+
+        * **GPM / 仿射** —— 数据只在 VTM 的 `_ALL` 通道输出，
+          需 provider 的 `get_geometry`（会触发一次额外解码）
+        * **色度树** —— 由 `chroma_blocks()` 单独取
+
+        **按能力而非按 codec 判断**（用 `hasattr`）——
+        `core/` 不该写 `if codec == "vvc"`，那会让每加一个标准
+        就改一次 core（SC-204/206 度量的正是这一点）。
+        """
+        if kind in (OverlayKind.GEO_PARTITION, OverlayKind.AFFINE_CONTROL):
+            provider = self._block_provider()
+            getter = getattr(provider, "get_geometry", None)
+            if getter is None:
+                return BlockInfoSet.unavailable(
+                    decode_order,
+                    AvailabilityState.UNAVAILABLE_TOOL_MISSING,
+                    "该编码标准无几何划分/仿射数据",
+                )
+            return getter(self.es, decode_order)
+        return self.blocks(decode_order)
+
+    def chroma_blocks(self, decode_order: int) -> BlockInfoSet:
+        """取色度树的逐块数据（VVC 双树特有，P7 的分量切换用）。
+
+        与 `blocks()` 并列而非加参数：其余三个标准没有独立的色度树，
+        给 `blocks()` 加一个恒为 None 的分量参数会污染通用接口。
+        provider 不支持时如实返回 unavailable。
+        """
+        provider = self._block_provider()
+        getter = getattr(provider, "get_chroma_blocks", None)
+        if getter is None:
+            return BlockInfoSet.unavailable(
+                decode_order,
+                AvailabilityState.UNAVAILABLE_TOOL_MISSING,
+                "该编码标准无独立的色度划分树",
+            )
+        return getter(self.es, decode_order)
 
     def _block_provider(self):
         """按 codec 选逐块数据来源。

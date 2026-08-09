@@ -29,9 +29,11 @@ from video_analyzer.adapters.vtm.vtmbms import (
     parse_file,
 )
 from video_analyzer.models.blocks import (
+    AffineMotion,
     BlockInfo,
     BlockInfoSet,
     ExtraStat,
+    GeoPartition,
     MotionVector,
 )
 from video_analyzer.models.enums import (
@@ -45,9 +47,19 @@ DECODE_TIMEOUT = 300.0
 """VTM 比 FFmpeg 慢得多，给足预算但不无限等。"""
 
 CHANNEL = "D_BLOCK_STATISTICS_CODED"
-"""只写实际编码用到的数据，体积小于 _ALL。
+"""默认通道：只写实际编码用到的数据，体积小于 _ALL。"""
 
-两条通道不可同时用（VTM 内有 CHECK 断言）。
+CHANNEL_ALL = "D_BLOCK_STATISTICS_ALL"
+"""全量通道。**GPM 的划分线与多边形只在这条通道输出**
+（`dtrace_blockstatistics.cpp:828`、`:848`），故 P7 的 GPM 图元
+必须用它取数。
+
+两条通道**不可同时用** —— VTM 在 `getAndStoreBlockStatistics`
+里有 CHECK 断言。故要 GPM 就得单独跑一次。
+
+实测代价（320x240 / 10 帧）：体积 1.99MB → 6.96MB（3.5 倍）、
+耗时 101ms → 207ms（2 倍）。故**不默认开** ——
+上层需要 GPM/Affine 图元时显式取（见 `get_geometry`）。
 """
 
 _IBC_ERROR_MARKER = "Invalid prediction mode"
@@ -109,16 +121,21 @@ class _DecodeRun:
 
 
 def _run_decoder(
-    decoder: Path, es_path: Path, poc: int | None, tmpdir: Path
+    decoder: Path,
+    es_path: Path,
+    poc: int | None,
+    tmpdir: Path,
+    channel: str = CHANNEL,
 ) -> _DecodeRun:
     """跑 VTM 取统计输出。
 
     :param poc: 只取该 POC；None 取全部。
         按帧取数是实测可行的（research §8.2）—— UHD 全流会产出 GB 级文本。
     :param tmpdir: 调用方管理生命周期（用完要删 —— 单帧 UHD 约 25MB）
+    :param channel: `CHANNEL`（默认）或 `CHANNEL_ALL`（GPM 需要）
     """
     stats = tmpdir / "stats.txt"
-    rule = f"{CHANNEL}:poc>=0" if poc is None else f"{CHANNEL}:poc=={poc}"
+    rule = f"{channel}:poc>=0" if poc is None else f"{channel}:poc=={poc}"
 
     proc = subprocess.run(
         [
@@ -166,6 +183,12 @@ class VtmBlockDataProvider:
         self._cache: dict[int, BlockInfoSet] = {}
         self._chroma_cache: dict[int, BlockInfoSet] = {}
         """色度树的块（双树时与亮度划分不同）。见 get_chroma_blocks。"""
+        self._geo_cache: dict[int, BlockInfoSet] = {}
+        """`_ALL` 通道的块（含 GPM 图元）。见 get_geometry。
+
+        与 `_cache` 分开：两条通道互斥，是两次独立解码的产物。
+        混用会让「默认浏览」也背上 ALL 的 3.5 倍体积。
+        """
 
     def get_blocks(self, es, frame_number: int) -> BlockInfoSet:
         if frame_number in self._cache:
@@ -214,7 +237,46 @@ class VtmBlockDataProvider:
             ),
         )
 
-    def _extract(self, frame_number: int) -> BlockInfoSet:
+    def get_geometry(self, es, frame_number: int) -> BlockInfoSet:
+        """取含 GPM 与 Affine 图元的块（P7）。
+
+        **不在 BlockDataProvider 协议里**，理由同 `get_chroma_blocks`。
+
+        与 `get_blocks` 的区别是**通道**：GPM 的划分线与多边形只在
+        `D_BLOCK_STATISTICS_ALL` 输出，而两条通道互斥（VTM 内有 CHECK
+        断言），故这里要单独跑一次解码。实测体积 3.5 倍、耗时 2 倍
+        （见 CHANNEL_ALL）—— 所以不合并到默认路径，
+        上层只在用户开启 GPM/Affine 叠加层时调。
+
+        Affine 在两条通道都有输出，故只要 Affine 的话 `get_blocks`
+        就够了 —— 本方法是为 GPM 而存在。
+        """
+        if frame_number in self._geo_cache:
+            return self._geo_cache[frame_number]
+        try:
+            result = self._extract(frame_number, channel=CHANNEL_ALL)
+        except VtmUnavailable as exc:
+            return BlockInfoSet.unavailable(
+                frame_number,
+                AvailabilityState.UNAVAILABLE_TOOL_MISSING,
+                exc.message_zh,
+            )
+        except subprocess.TimeoutExpired:
+            return BlockInfoSet.unavailable(
+                frame_number,
+                AvailabilityState.UNAVAILABLE_DECODE_FAILED,
+                f"VTM 解码超时（{DECODE_TIMEOUT:.0f}s）",
+            )
+        except Exception as exc:  # noqa: BLE001 — 取数失败不得崩溃
+            return BlockInfoSet.unavailable(
+                frame_number,
+                AvailabilityState.UNAVAILABLE_DECODE_FAILED,
+                f"几何图元提取失败：{exc}",
+            )
+        self._geo_cache[frame_number] = result
+        return result
+
+    def _extract(self, frame_number: int, *, channel: str = CHANNEL) -> BlockInfoSet:
         """提取该帧，并把同一次解码里的其余帧一并填进缓存。
 
         VTM 是全流解码 —— 一次跑就产出全部帧的统计。故按帧丢弃其余
@@ -228,15 +290,15 @@ class VtmBlockDataProvider:
         decoder = find_decoder(self._decoder_override)
         tmpdir = Path(tempfile.mkdtemp(prefix="va_vtm_"))
         try:
-            return self._extract_in(decoder, frame_number, tmpdir)
+            return self._extract_in(decoder, frame_number, tmpdir, channel)
         finally:
             # 单帧 UHD 约 25MB，全流可达 GB 级 —— 必须清理
             shutil.rmtree(tmpdir, ignore_errors=True)
 
     def _extract_in(
-        self, decoder: Path, frame_number: int, tmpdir: Path
+        self, decoder: Path, frame_number: int, tmpdir: Path, channel: str = CHANNEL
     ) -> BlockInfoSet:
-        run = _run_decoder(decoder, self.es_path, None, tmpdir)
+        run = _run_decoder(decoder, self.es_path, None, tmpdir, channel)
         reason = _diagnose(run.output)
 
         if not run.stats_path.exists():
@@ -277,7 +339,9 @@ class VtmBlockDataProvider:
                 f"{reason + ' ' if reason else ''}{TRUNCATION_NOTE}",
             )
 
-        # 一次解码填全部帧的缓存（截断的最后一帧除外，理由同上）
+        # 一次解码填全部帧的缓存（截断的最后一帧除外，理由同上）。
+        # 两条通道各填各的缓存 —— 混用会让默认路径背上 ALL 的体积。
+        luma_cache = self._geo_cache if channel == CHANNEL_ALL else self._cache
         result: BlockInfoSet | None = None
         for idx, poc in enumerate(pocs):
             if poc not in intact:
@@ -286,14 +350,15 @@ class VtmBlockDataProvider:
             # 默认给亮度树 —— 协议的 get_blocks 没有分量参数（SC-206：
             # 协议不得为某个标准改动）。色度树经 get_chroma_blocks 取，
             # 供 P7 的双树分量切换用。
-            self._chroma_cache[idx] = _to_block_info_set(
-                idx, poc, header, records, chroma=True
-            )
+            if channel != CHANNEL_ALL:
+                self._chroma_cache[idx] = _to_block_info_set(
+                    idx, poc, header, records, chroma=True
+                )
             luma = _to_block_info_set(idx, poc, header, records, chroma=False)
             if idx == frame_number:
                 result = luma
             else:
-                self._cache[idx] = luma
+                luma_cache[idx] = luma
 
         if result is None:  # 不该发生（前面已查过范围与截断）
             return BlockInfoSet.unavailable(
@@ -396,10 +461,117 @@ def _motion_vectors(
     return tuple(out)
 
 
+def _geo_partitions(
+    rec: BlockRecord, scales: dict[str, int]
+) -> tuple[GeoPartition, ...]:
+    """构造 GPM 的几何划分（P7）。
+
+    数据来自两处，各自可能单独存在：
+
+    * `GeoPartitioning`（CU 级，一条）—— 划分线端点。
+      **坐标是 CU 相对的**：VTM 的 `retrieveGeoPolygons` 给多边形加了
+      `TL` 偏移、给 `linePositions` 没加（源码 :471 的循环只遍历
+      `geoPartitions`）。此处补上偏移使上层坐标系统一
+      （章程 IV：工具的怪癖封在 adapter 内）。
+    * `GeoMVL0`/`GeoMVL1`（分区级，每分区一条）—— 多边形角点
+      （已是绝对坐标）与该分区的 MV。
+    """
+    line = rec.values.get("GeoPartitioning")
+    line_abs: tuple[int, int, int, int] | None = None
+    if isinstance(line, tuple) and len(line) == 4:
+        line_abs = (
+            line[0] + rec.x, line[1] + rec.y,
+            line[2] + rec.x, line[3] + rec.y,
+        )
+
+    # 按出现顺序聚合分区：同一分区的 L0/L1 共享同一个多边形
+    parts: list[tuple[tuple[tuple[int, int], ...], list[MotionVector]]] = []
+    for stat in rec.polygons:
+        if not stat.name.startswith("Geo"):
+            continue
+        entry = next((p for p in parts if p[0] == stat.polygon), None)
+        if entry is None:
+            entry = (stat.polygon, [])
+            parts.append(entry)
+        if stat.vector is None:
+            continue
+        scale = scales.get(stat.name, MV_QUARTER_PEL_SCALE)
+        xs = [p[0] for p in stat.polygon]
+        ys = [p[1] for p in stat.polygon]
+        entry[1].append(
+            MotionVector(
+                part_x=min(xs), part_y=min(ys),
+                part_w=max(max(xs) - min(xs), 1),
+                part_h=max(max(ys) - min(ys), 1),
+                list_idx=1 if stat.name.endswith("L1") else 0,
+                mv_x=_to_quarter_pel(stat.vector[0], scale),
+                mv_y=_to_quarter_pel(stat.vector[1], scale),
+            )
+        )
+
+    if not parts:
+        if line_abs is None:
+            return ()
+        # 只有划分线 —— 如实给线，不编造多边形（章程 I.1）
+        return (
+            GeoPartition(
+                line_x0=line_abs[0], line_y0=line_abs[1],
+                line_x1=line_abs[2], line_y1=line_abs[3],
+            ),
+        )
+
+    # 划分线是 CU 级的，两个分区共用一条 —— 只挂在第一个分区上，
+    # 免得渲染时重复画同一条线
+    return tuple(
+        GeoPartition(
+            polygon=polygon,
+            line_x0=line_abs[0] if line_abs and idx == 0 else None,
+            line_y0=line_abs[1] if line_abs and idx == 0 else None,
+            line_x1=line_abs[2] if line_abs and idx == 0 else None,
+            line_y1=line_abs[3] if line_abs and idx == 0 else None,
+            motion_vectors=tuple(mvs),
+        )
+        for idx, (polygon, mvs) in enumerate(parts)
+    )
+
+
+def _affine_motions(
+    rec: BlockRecord, scales: dict[str, int]
+) -> tuple[AffineMotion, ...]:
+    """构造仿射控制点 MV（P7）。
+
+    VTM 恒写三个控制点（左上、右上、左下），4 参数模型下第三点是
+    导出的 —— **不判断哪个是导出的**，如实全给
+    （`AffineType` 已在 extra 里说明是 4 还是 6 参数）。
+    """
+    out: list[AffineMotion] = []
+    for name, list_idx in (("AffineMVL0", 0), ("AffineMVL1", 1)):
+        pts = rec.values.get(name)
+        if not isinstance(pts, tuple) or len(pts) < 2:
+            continue
+        scale = scales.get(name, MV_QUARTER_PEL_SCALE)
+        out.append(
+            AffineMotion(
+                list_idx=list_idx,
+                control_points=tuple(
+                    (_to_quarter_pel(p[0], scale), _to_quarter_pel(p[1], scale))
+                    for p in pts
+                ),
+                block_x=rec.x,
+                block_y=rec.y,
+                block_w=max(rec.width, 1),
+                block_h=max(rec.height, 1),
+            )
+        )
+    return tuple(out)
+
+
 def _mv_scales(header: VtmbmsHeader) -> dict[str, int]:
     """从头部声明取各向量项的 Scale。"""
     out: dict[str, int] = {}
-    for name in ("MVL0", "MVL1"):
+    for name in (
+        "MVL0", "MVL1", "GeoMVL0", "GeoMVL1", "AffineMVL0", "AffineMVL1",
+    ):
         decl = header.by_name(name)
         out[name] = decl.scale if decl and decl.scale else MV_QUARTER_PEL_SCALE
     return out
@@ -446,6 +618,8 @@ def _to_block_info_set(
                 motion_vectors=_motion_vectors(
                     vals, rec.x, rec.y, rec.width, rec.height, scales
                 ),
+                geo_partitions=_geo_partitions(rec, scales),
+                affine_mvs=_affine_motions(rec, scales),
                 source=SourceKind.VTM_TRACE,
                 extra=_extra_of(vals, header),
             )

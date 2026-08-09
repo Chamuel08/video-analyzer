@@ -187,6 +187,18 @@ class MainWindow(QMainWindow):
             overlay_menu.addAction(act)
             self.overlay_actions[kind] = act
         overlay_menu.addSeparator()
+
+        # 分量切换（VVC 双树，v0.4 P7）。放叠加层菜单里是因为它改的是
+        # 「叠加层画哪棵树」，不是画面本身。非双树流下无效果 ——
+        # 此处不按 codec 隐藏（gui 不认识具体标准，章程 V），
+        # 取不到色度树时叠加层会如实提示。
+        self.act_chroma_tree = QAction("按色度树显示（双树）", self)
+        self.act_chroma_tree.setCheckable(True)
+        self.act_chroma_tree.setChecked(self.state.show_chroma_tree)
+        self.act_chroma_tree.toggled.connect(self._on_chroma_tree_toggled)
+        overlay_menu.addAction(self.act_chroma_tree)
+
+        overlay_menu.addSeparator()
         act_clear = QAction("全部关闭", self)
         act_clear.triggered.connect(self._clear_overlays)
         overlay_menu.addAction(act_clear)
@@ -534,6 +546,10 @@ class MainWindow(QMainWindow):
         ]
         self._refresh_overlays()
 
+    def _on_chroma_tree_toggled(self, checked: bool) -> None:
+        self.state.show_chroma_tree = checked
+        self._refresh_overlays()
+
     def _clear_overlays(self) -> None:
         for act in self.overlay_actions.values():
             act.setChecked(False)
@@ -557,23 +573,42 @@ class MainWindow(QMainWindow):
         self.runner.submit(worker)
 
     def _build_overlay_image(self, frame_no: int, kinds, *, cancel=None):
-        """在 worker 线程构造叠加图。返回 (帧号, QImage|None, 提示文本)。"""
+        """在 worker 线程构造叠加图。返回 (帧号, QImage|None, 提示文本)。
+
+        **不同叠加层的数据来源可能不同**（GPM 要另一条 trace 通道、
+        色度树是独立的划分），故按 kind 逐个取而非统一取一份。
+        session 负责按能力分发，此处不判断 codec（章程 V）。
+        """
         session = self.session
         if session is None:
             return (frame_no, None, "")
-        blocks = session.blocks(frame_no, cancel=cancel)
-        if not blocks.ok:
+
+        # 分量切换：选了色度就整幅按色度树画（双树时两棵树几何不同，
+        # 同屏叠会互相遮盖 —— plan 的风险表倾向分量切换而非同屏）
+        if self.state.show_chroma_tree:
+            base = session.chroma_blocks(frame_no)
+        else:
+            base = session.blocks(frame_no, cancel=cancel)
+        if not base.ok:
             return (
                 frame_no,
                 None,
-                f"{labels.MSG['blocks_unavailable']}：{blocks.unavailable_reason_zh}",
+                f"{labels.MSG['blocks_unavailable']}：{base.unavailable_reason_zh}",
             )
         from video_analyzer.core.overlay_builder import build_overlay
 
-        overlays = [
-            build_overlay(k, blocks, opacity=self.state.overlay_opacity)
-            for k in kinds
-        ]
+        overlays = []
+        for k in kinds:
+            blocks = base
+            if not self.state.show_chroma_tree:
+                got = session.blocks_for_overlay(frame_no, k)
+                # 取不到就退回主数据 —— 该 kind 自然产不出图元，
+                # 不该因此让整幅叠加层失败
+                if got.ok:
+                    blocks = got
+            overlays.append(
+                build_overlay(k, blocks, opacity=self.state.overlay_opacity)
+            )
         entry = session.require_index().entry(frame_no)
         width, height = session._dimensions(entry) if entry else (0, 0)
         image = render_overlays(overlays, width or 0, height or 0)

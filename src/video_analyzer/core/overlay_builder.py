@@ -19,8 +19,11 @@ from video_analyzer.models.blocks import (
     BlockOverlay,
     BorderPath,
     ColorMapSpec,
+    ControlPoints,
+    FilledPolygon,
     FilledRect,
     LegendEntry,
+    LineSegment,
     OverlayLegend,
     OverlayPrimitive,
 )
@@ -55,6 +58,8 @@ def build_overlay(
         OverlayKind.MOTION_VECTOR: _build_motion_vectors,
         OverlayKind.MB_PARTITION: _build_partitions,
         OverlayKind.SLICE_BOUNDARY: _build_slice_boundary,
+        OverlayKind.GEO_PARTITION: _build_geo_partition,
+        OverlayKind.AFFINE_CONTROL: _build_affine_control,
     }[kind]
     primitives, legend = builder(blocks)
 
@@ -147,6 +152,111 @@ def _build_motion_vectors(blocks: BlockInfoSet):
         entries=tuple(entries),
     )
     return prims, legend
+
+
+# --------------------------------------------- VVC 新图元（v0.4 P7）
+
+
+def _build_geo_partition(blocks: BlockInfoSet):
+    """GPM 的几何划分：两片各自填色 + 划分线。
+
+    本模块仍与标准解耦 —— 读的是 `BlockInfo.geo_partitions`，
+    不知道数据来自 VTM。非 GPM 的块自然不产图元
+    （其余三个标准的 BlockInfo 该字段恒为空）。
+    """
+    prims: list[OverlayPrimitive] = []
+    n_cu = 0
+    has_line = False
+
+    for b in blocks.blocks:
+        if not b.geo_partitions:
+            continue
+        n_cu += 1
+        for idx, gp in enumerate(b.geo_partitions):
+            if len(gp.polygon) >= 3:
+                prims.append(
+                    FilledPolygon(
+                        points=gp.polygon,
+                        rgba=palette.GEO_PARTITION_COLORS[
+                            idx % len(palette.GEO_PARTITION_COLORS)
+                        ],
+                    )
+                )
+            if gp.has_line:
+                has_line = True
+                prims.append(
+                    LineSegment(
+                        x0=gp.line_x0, y0=gp.line_y0,
+                        x1=gp.line_x1, y1=gp.line_y1,
+                        rgba=palette.GEO_LINE_COLOR,
+                        line_width=1.5,
+                    )
+                )
+
+    entries = [
+        LegendEntry(label_zh=f"分区 {i}", rgba=c)
+        for i, c in enumerate(palette.GEO_PARTITION_COLORS)
+    ] if n_cu else []
+    if has_line:
+        entries.append(
+            LegendEntry(label_zh="划分线", rgba=palette.GEO_LINE_COLOR)
+        )
+
+    title = palette.OVERLAY_LABELS[OverlayKind.GEO_PARTITION]
+    suffix = f"（{n_cu} 个 CU）" if n_cu else "（本帧无 GPM 块）"
+    return prims, OverlayLegend(
+        title_zh=f"{title}{suffix}", entries=tuple(entries)
+    )
+
+
+def _build_affine_control(blocks: BlockInfoSet):
+    """仿射控制点：从各角点画出该点的 MV。
+
+    控制点顺序是左上、右上、左下（VTM 的写出顺序），故第 i 个点
+    的锚位置按此映射。**不画第四角** —— 那个点不是控制点，
+    画上去会让用户以为有四个。
+    """
+    prims: list[OverlayPrimitive] = []
+    n_cu = 0
+
+    for b in blocks.blocks:
+        if not b.affine_mvs:
+            continue
+        n_cu += 1
+        for am in b.affine_mvs:
+            corners = (
+                (am.block_x, am.block_y),
+                (am.block_x + am.block_w, am.block_y),
+                (am.block_x, am.block_y + am.block_h),
+            )
+            # ControlPoints 的每项是 (x, y, dx, dy)，dx/dy 是**位移**
+            # 而非终点 —— 渲染层画 (x,y)→(x+dx,y+dy) 并在 (x,y) 点圆。
+            # 一个图元画完三个点，不再叠 Arrow（那会重复画同一条线）。
+            prims.append(
+                ControlPoints(
+                    points=tuple(
+                        (
+                            cx, cy,
+                            round(mvx / palette.MV_SCALE_FACTOR),
+                            round(mvy / palette.MV_SCALE_FACTOR),
+                        )
+                        for (cx, cy), (mvx, mvy) in zip(
+                            corners, am.control_points
+                        )
+                    ),
+                    rgba=palette.AFFINE_CONTROL_COLOR,
+                )
+            )
+
+    entries = (
+        [LegendEntry(label_zh="控制点 MV", rgba=palette.AFFINE_CONTROL_COLOR)]
+        if n_cu else []
+    )
+    title = palette.OVERLAY_LABELS[OverlayKind.AFFINE_CONTROL]
+    suffix = f"（{n_cu} 个 CU）" if n_cu else "（本帧无仿射块）"
+    return prims, OverlayLegend(
+        title_zh=f"{title}{suffix}", entries=tuple(entries)
+    )
 
 
 # ------------------------------------------------------------ 划分与切片

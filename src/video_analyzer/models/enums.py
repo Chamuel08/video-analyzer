@@ -168,6 +168,11 @@ class OverlayKind(str, Enum):
     MOTION_VECTOR = "motion_vector"
     QP_HEATMAP = "qp_heatmap"
     SLICE_BOUNDARY = "slice_boundary"
+    GEO_PARTITION = "geo_partition"
+    """VVC 的 GPM 几何划分（v0.4 P7）。数据只在 VTM 的 _ALL 通道输出，
+    故开启它会触发一次额外解码 —— 上层需提示等待。"""
+    AFFINE_CONTROL = "affine_control"
+    """VVC 的 Affine 控制点 MV（v0.4 P7）。"""
 
 
 class Severity(str, Enum):

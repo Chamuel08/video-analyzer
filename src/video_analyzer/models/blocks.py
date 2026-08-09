@@ -89,6 +89,58 @@ class BlockPartition(BaseModel):
     motion_vectors: tuple[MotionVector, ...] = ()
 
 
+class GeoPartition(BaseModel):
+    """GPM（几何划分）的一个分区（v0.4 P7）。
+
+    VVC 的 GPM 把一个 CU 沿任意角度的直线切成两片，各带独立 MV ——
+    这是**矩形分区表达不了**的第一个工具，故不能塞进 BlockPartition。
+
+    ``polygon`` 与 ``line_*`` **都是绝对像素坐标**。VTM 的 trace 里
+    多边形是绝对的、划分线却是 CU 相对的（源码给多边形加了 TL 偏移、
+    给线没加），该差异由 adapter 消除 —— 上层拿到的坐标系统一。
+    """
+
+    model_config = {"frozen": True}
+
+    polygon: tuple[tuple[int, int], ...] = Field(default=(), max_length=5)
+    """分区的角点（3–5 个）。GPM 的分区是凸多边形。"""
+    line_x0: int | None = None
+    line_y0: int | None = None
+    line_x1: int | None = None
+    line_y1: int | None = None
+    """划分线的两个端点。与 polygon 各自可得 —— 线来自 CU 级的
+    GeoPartitioning 项，多边形来自分区级的 GeoMVL0/L1 项。"""
+    motion_vectors: tuple[MotionVector, ...] = ()
+
+    @property
+    def has_line(self) -> bool:
+        return self.line_x0 is not None and self.line_x1 is not None
+
+
+class AffineMotion(BaseModel):
+    """仿射运动的控制点 MV（v0.4 P7）。
+
+    VVC 的 Affine 用 2 个（4 参数）或 3 个（6 参数）控制点 MV
+    描述一个 CU 的旋转/缩放 —— 单个平移 MV 表达不了，
+    故不能用 MotionVector 顶替。
+
+    ``control_points`` 的顺序即 VTM 的写出顺序：
+    左上、右上、左下。4 参数模型下第三点由前两点导出，
+    VTM 仍写出三个值 —— 如实保留，不判断哪个是「导出的」。
+    """
+
+    model_config = {"frozen": True}
+
+    list_idx: int = Field(ge=0, le=1)
+    control_points: tuple[tuple[int, int], ...] = Field(min_length=2, max_length=3)
+    """各控制点的 MV，单位 1/4 像素（同 MotionVector 的约定）。"""
+    block_x: int = Field(ge=0)
+    block_y: int = Field(ge=0)
+    block_w: int = Field(gt=0)
+    block_h: int = Field(gt=0)
+    """控制点挂在哪个 CU 上 —— 渲染时要知道把点画在哪三个角。"""
+
+
 class BlockInfo(BaseModel):
     """一个宏块（后续标准为 CU/superblock）的信息。
 
@@ -116,6 +168,11 @@ class BlockInfo(BaseModel):
     motion_vectors: tuple[MotionVector, ...] = ()
     extra: dict[str, ExtraStat] = Field(default_factory=dict)
     source: SourceKind = SourceKind.FFMPEG_DECODE
+
+    geo_partitions: tuple[GeoPartition, ...] = ()
+    """几何划分（VVC 的 GPM）。非 GPM 块为空 —— 见 GeoPartition。"""
+    affine_mvs: tuple[AffineMotion, ...] = ()
+    """仿射控制点 MV（VVC 的 Affine）。非仿射块为空。"""
 
     def contains(self, px: int, py: int) -> bool:
         return self.x <= px < self.x + self.width and self.y <= py < self.y + self.height
@@ -235,7 +292,15 @@ class FilledPolygon(BaseModel):
 
 
 class ControlPoints(BaseModel):
-    """控制点位移（v0.1 不使用）—— VVC Affine 的控制点 MV。"""
+    """控制点位移 —— VVC Affine 的控制点 MV（v0.4 P7 启用）。
+
+    每项是 ``(x, y, dx, dy)``：``x``/``y`` 是控制点所在的角点（绝对像素），
+    ``dx``/``dy`` 是**该点的位移**（相对量，非终点坐标）——
+    渲染时画 ``(x, y) → (x + dx, y + dy)`` 并在 ``(x, y)`` 处点一个圆。
+
+    位移为零的点仍要给出：那是「这个块是仿射编码的」的证据，
+    不画就看不出该块与普通平移块的区别。
+    """
 
     model_config = {"frozen": True}
     shape: Literal["control_points"] = "control_points"

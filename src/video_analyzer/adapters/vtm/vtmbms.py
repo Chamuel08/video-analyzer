@@ -336,7 +336,17 @@ class BlockRecord:
     height: int
     is_chroma_tree: bool
     values: dict[str, object] = field(default_factory=dict)
-    """项名 → 值。标量为 int，向量为 (x, y)，line/affine/polygon 为元组。"""
+    """项名 → 值。标量为 int，向量为 (x, y)，line/affine 为元组。
+
+    **多边形项不进这里** —— 一个 GPM 的 CU 有两条同名的 `GeoMVL0`
+    （两个分区各一条），dict 会让后者覆盖前者。见 `polygons`。
+    """
+    polygons: list[BlockStat] = field(default_factory=list)
+    """多边形形式的数据行（GPM 的分区），按出现顺序。
+
+    单独成列表而非进 `values`：同一个 CU 的两个分区**项名相同**，
+    只有顺序能区分（第一条是分区 0）。实测 GPM 的 CU 恒有两条。
+    """
 
     @property
     def degenerate(self) -> bool:
@@ -379,6 +389,13 @@ def group_by_block(stats: list[BlockStat]) -> list[BlockRecord]:
         elif cur is None:
             continue  # 锚点前的孤立行（实测不出现，防御性跳过）
 
+        # 多边形行单独收 —— 同一 CU 的两个 GPM 分区项名相同，
+        # 进 values 会互相覆盖。它们的「位置」是角点列表而非 CU 几何，
+        # 故也不参与下面的退化位置修正。
+        if s.polygon:
+            cur.polygons.append(s)
+            continue
+
         value: object | None = None
         if s.vector is not None:
             value = s.vector
@@ -386,8 +403,6 @@ def group_by_block(stats: list[BlockStat]) -> list[BlockRecord]:
             value = s.line
         elif s.affine:
             value = s.affine
-        elif s.polygon:
-            value = s.polygon
         elif s.scalar is not None:
             value = s.scalar
         if value is not None:

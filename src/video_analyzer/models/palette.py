@@ -105,7 +105,24 @@ OVERLAY_LABELS: dict[OverlayKind, str] = {
     OverlayKind.MOTION_VECTOR: "运动矢量",
     OverlayKind.QP_HEATMAP: "QP 热力图",
     OverlayKind.SLICE_BOUNDARY: "切片边界",
+    OverlayKind.GEO_PARTITION: "几何划分（GPM）",
+    OverlayKind.AFFINE_CONTROL: "仿射控制点",
 }
+
+# --------------------------------------------- VVC 新图元（v0.4 P7）
+
+GEO_PARTITION_COLORS: tuple[Rgba, ...] = (
+    (250, 170, 60, 150),
+    (90, 190, 240, 150),
+)
+"""GPM 的两个分区各一色 —— 两片必须视觉可分，否则看不出划分方向。"""
+
+GEO_LINE_COLOR: Rgba = (255, 255, 255, 230)
+"""划分线：高对比白，压在两片填充之上。"""
+
+AFFINE_CONTROL_COLOR: Rgba = (240, 90, 200, 220)
+"""仿射控制点的箭头色 —— 与常规 MV（蓝/黄）区分开，
+否则用户分不清「这个块是仿射的」还是「普通平移」。"""
 
 # ------------------------------------------------------------ 帧类型
 

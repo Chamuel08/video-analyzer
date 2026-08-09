@@ -27,6 +27,13 @@ class ViewState:
     overlays: list[str] = field(default_factory=list)
     overlay_opacity: float = 0.6
     selected_nal: int | None = None
+    show_chroma_tree: bool = False
+    """按色度树而非亮度树画叠加层（VVC 双树，v0.4 P7）。
+
+    双树时两棵树的划分不同，同屏叠会互相遮盖，故做**分量切换**
+    而非同屏显示。非双树的流或其余标准下该开关无效果 ——
+    取不到色度树时叠加层会如实提示。
+    """
 
     def enabled_overlays(self) -> list[OverlayKind]:
         out = []

@@ -599,6 +599,22 @@ def gen_vvc(out: Path) -> None:
     )
     log(dst.name, dst)
 
+    # GPM 与 Affine 的新图元（v0.4 P7）。同样必须 --IBC=0。
+    #
+    # `--Geo=1` 实测产不出任何几何划分 —— 该选项的默认值就是 4
+    # （不是布尔开关，是「模式数」），置 1 反而把候选数压到最低。
+    # 用默认的 4 才有输出：实测 77 个 GeoPartitioning + 129 个 GeoMVL0
+    # + 40 个 AffineMVL0，一条流同时覆盖两类图元。
+    #
+    # ⚠️ GPM 只在 `D_BLOCK_STATISTICS_ALL` 通道输出（research §11.1），
+    # 用默认的 `_CODED` 通道解这条流会看不到任何 Geo* 项。
+    dst = out / "vvc_geo_affine.266"
+    encode_vvc(
+        dst, frames=10, preset="medium",
+        tools=["--IBC=0", "--Geo=4", "--Affine=1", "--MaxMTTDepth=3"],
+    )
+    log(dst.name, dst)
+
     # 双树（亮度/色度独立划分，VVC 特有难点之一）
     for state in (1, 0):
         dst = out / f"vvc_dualtree_{'on' if state else 'off'}.266"
