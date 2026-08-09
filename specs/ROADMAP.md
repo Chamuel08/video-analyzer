@@ -15,7 +15,7 @@
 | v0.1 | [`001-avc-core-mvp`](001-avc-core-mvp/) | 核心框架 + H.264/AVC 全链路（语法树/逐帧解码图/逐块叠加/统计/导出） | Draft |
 | v0.2 | [`002-hevc-analysis`](002-hevc-analysis/) | HEVC/H.265：CTU 四叉树、SAO、参数集三级；libde265 逐块 | **已完成** |
 | v0.3 | [`003-av1-analysis`](003-av1-analysis/) | AV1：OBU 语法、superblock、CDEF/LR/Film Grain；libaom inspect 逐块 | **P0–P6 全部完成** |
-| v0.4 | [`004-vvc-analysis`](004-vvc-analysis/) | VVC/H.266：QTMT 划分、ALF/LMCS/MIP/Affine；VTM VTMBMS 逐块 | Planned |
+| v0.4 | [`004-vvc-analysis`](004-vvc-analysis/) | VVC/H.266：QTMT 划分、ALF/LMCS/MIP/Affine；VTM VTMBMS 逐块 | ✅ P0–P8 完成 |
 
 ## 逐块数据来源（决定各版本工程量）
 
@@ -187,10 +187,28 @@ v0.2–v0.4 除交付各自标准的分析能力外，各自检验 v0.1 的一�
 |---|---|---|
 | v0.2 HEVC | **adapter 协议能否容纳非子进程形态**（HEVC 走 `ctypes` 绑定 C API 拿数组） | SC-206：`adapters/base` 无需修改 |
 | v0.3 AV1 | **`NalUnit` 抽象能否容纳 OBU**（无起始码、有显式 size、帧类型体系不同） | Complexity Tracking 必须记录泛化决策 → ✅ [已记录](003-av1-analysis/plan.md#complexity-tracking)：选择复用 `NalUnit` 而非泛化，代价已列明 |
-| v0.4 VVC | **图元抽象与参数集版本管理**（GPM 多边形、Affine 控制点、APS 三元组关联） | SC-403/404 |
+| v0.4 VVC | **图元抽象与参数集版本管理**（GPM 多边形、Affine 控制点、APS 三元组关联） | SC-403/404 → ✅ 全部通过；v0.1 预留的 `LineSegment`/`FilledPolygon`/`ControlPoints` 三个图元刚好够用，渲染层零改动 |
 
 三个版本共同度量 `gui/` + `core/` 的改动行数（v0.2 的 SC-204 定为 ≤ 200 行）。
 改动量超标意味着 v0.1 抽象有缺陷，应回溯修正而非继续堆砌分支。
+
+实测结果：
+
+| 版本 | `core/`+`gui/` 新增行 | `gui/` codec 字面量 |
+|---|---|---|
+| v0.2 HEVC | 0 | 0 |
+| v0.3 AV1 | 0 | 0 |
+| **v0.4 VVC** | **325（超预算）** | 0 |
+
+⚠️ **v0.4 破了这条指标**，如实记录而非调整口径 ——
+归因与决定见 [plan 的 Complexity Tracking](004-vvc-analysis/plan.md#complexity-tracking)。
+要点：325 行里**没有一行是 `if codec == "vvc"`**（`gui/` 的 codec
+字面量仍为 0，新能力用 `hasattr` 分发），超预算的原因是
+**VVC 引入了前三个标准没有的图元类型与树结构**（GPM/Affine/双树），
+这类扩展必然落在 `models/` + `overlay_builder` + `gui/`。
+结论是 200 行阈值基于「新标准只增 adapter 与 syntax」的假设，
+该假设对 HEVC/AV1 成立、对 VVC 不成立；真正该守的是
+codec 字面量不增长，已由 `test_core_dispatches_new_capabilities_by_hasattr_not_codec` 锁住。
 
 ## 跨版本不变量
 

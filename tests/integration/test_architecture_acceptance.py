@@ -105,11 +105,46 @@ def test_vvc_dual_tree_api_stays_out_of_protocol():
     """双树取数**不得**进 BlockDataProvider 协议（SC-206）。
 
     `get_chroma_blocks` 是 VVC 独有的概念 —— 进协议会让其余三个
-    标准背上一个空实现。上层按 codec 判断是否调用。
+    标准背上一个空实现。上层按能力（hasattr）判断是否调用。
     """
     from video_analyzer.adapters.base import BlockDataProvider
 
     assert not hasattr(BlockDataProvider, "get_chroma_blocks")
+    assert not hasattr(BlockDataProvider, "get_geometry")
+
+
+def test_core_dispatches_new_capabilities_by_hasattr_not_codec():
+    """`core/` 分发 VVC 特有能力时**按能力而非按 codec**。
+
+    v0.4 的 `core/`+`gui/` 改动 325 行，超了 SC-204 的 200 行预算
+    （plan 的 Complexity Tracking 有归因）。但真正该守的不变量是
+    「不随标准增长的 if-else」—— 故此处锁住分发方式：
+    `blocks_for_overlay` / `chroma_blocks` 里不得出现 codec 字面量。
+
+    若有人把它们改成 `if codec == "vvc"`，加第五个标准时就要再改一次。
+    """
+    import inspect
+    import textwrap
+
+    from video_analyzer.core.session import AnalysisSession
+
+    for name in ("blocks_for_overlay", "chroma_blocks"):
+        fn = getattr(AnalysisSession, name)
+        src = textwrap.dedent(inspect.getsource(fn))
+        # 走 AST 而非字符串搜索 —— 说明性的 docstring 里会提到
+        # 「不要写 if codec == "vvc"」，那不是真的分支
+        tree = ast.parse(src)
+        literals = {
+            node.value
+            for node in ast.walk(tree)
+            if isinstance(node, ast.Constant)
+            and isinstance(node.value, str)
+            and node.value in ("h264", "hevc", "av1", "vvc")
+        }
+        assert not literals, (
+            f"{name} 里出现了 codec 字面量 {literals} —— 应按能力分发"
+        )
+        assert "hasattr" in src or "getattr" in src
 
 
 # ============================================ SC-204：改动局部化
