@@ -519,6 +519,7 @@ def encode_vvc(
     frames: int = 20,
     tools: list[str] | None = None,
     qp: int = VVC_QP,
+    preset: str = VVC_PRESET,
 ) -> None:
     """用 testsrc2 合成源编码一条 VVC 流。
 
@@ -534,7 +535,7 @@ def encode_vvc(
         )
         argv = [
             VVC_ENCODER, "-i", str(yuv), "-s", size, "-fr", "25",
-            "-f", str(frames), "--preset", VVC_PRESET, "-q", str(qp),
+            "-f", str(frames), "--preset", preset, "-q", str(qp),
             *(tools or []),
             "-b", str(out),
         ]
@@ -581,6 +582,22 @@ def gen_vvc(out: Path) -> None:
             dst = out / f"vvc_{tool.lower()}_{'on' if state else 'off'}.266"
             encode_vvc(dst, frames=10, tools=[f"--{tool}={state}"])
             log(dst.name, dst)
+
+    # 逐块分析专用流（v0.4 P6、SC-403）。两处与其余 VVC fixture 不同：
+    #
+    # 1. **--IBC=0**：VTM 的 block statistics 遇到 IBC/Palette 会抛异常
+    #    （research §8.1），带 IBC 的流取不到完整逐块数据
+    # 2. **强制 MTT 划分**：`faster` 预设实测产不出任何 BT/TT
+    #    （vvc_ibc_off.266 全 10 帧是纯四叉树，非方块数为 0），
+    #    而 SC-403 要求「BT/TT 可区分」。medium 预设 + MaxMTTDepth=3
+    #    + QtbttExtraFast=0 实测得 1141 个非方块 CU
+    dst = out / "vvc_qtmt.266"
+    encode_vvc(
+        dst, frames=10, preset="medium",
+        tools=["--IBC=0", "--MaxMTTDepth=3", "--MaxMTTDepthI=3",
+               "--QtbttExtraFast=0"],
+    )
+    log(dst.name, dst)
 
     # 双树（亮度/色度独立划分，VVC 特有难点之一）
     for state in (1, 0):

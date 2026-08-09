@@ -219,3 +219,81 @@ def test_non_inspect_executable_is_probe_failed(monkeypatch, tmp_path):
     tool = reg.tools["libaom-inspect"]
     assert tool.availability is Availability.PROBE_FAILED
     assert not reg.has(Capability.AV1_BLOCKS)
+
+
+# ==================================================== VTM（v0.4 VVC 逐块）
+
+
+def test_probe_includes_vtm():
+    reg = probe()
+    assert "vtm-decoder" in reg.tools
+    assert Capability.VVC_BLOCKS in reg.capabilities
+
+
+def test_vtm_version_from_banner():
+    """VTM 的版本横幅给得出版本号 —— 不像 inspect 只能留 None。"""
+    reg = probe()
+    tool = reg.tools["vtm-decoder"]
+    if not tool.ok:
+        pytest.skip("本机未构建 VTM")
+    assert tool.version is not None
+    assert reg.status(Capability.VVC_BLOCKS).provider.startswith("VTM ")
+
+
+def test_missing_vtm_degrades_only_vvc_blocks(monkeypatch):
+    """缺 VTM 时只有 VVC 逐块不可用（章程 IV.2）。
+
+    VVC 的语法层与 40+ 项工具识别是自研实现，不依赖 VTM。
+    """
+    from video_analyzer.adapters.vtm import blockdata
+
+    def _missing(path=None):
+        raise blockdata.VtmUnavailable(
+            "未找到 VTM 的 DecoderApp（运行 scripts/build_vtm.sh 构建）"
+        )
+
+    monkeypatch.setattr(blockdata, "find_decoder", _missing)
+
+    reg = probe()
+    assert reg.tools["vtm-decoder"].availability is Availability.TOOL_MISSING
+    assert not reg.has(Capability.VVC_BLOCKS)
+    assert "build_vtm" in reg.status(Capability.VVC_BLOCKS).reason_zh
+    assert reg.has(Capability.SYNTAX)
+
+
+def test_vtm_without_tracing_is_probe_failed(monkeypatch, tmp_path):
+    """**未开 ENABLE_TRACING 的 VTM 跑得通但不产出统计** ——
+    必须报 probe_failed 而非谎称可用，否则逐块分析静默失败
+    （research §8.2 的实测坑）。
+    """
+    fake = tmp_path / "DecoderApp"
+    fake.write_text(
+        "#!/bin/sh\n"
+        "echo 'VVCSoftware: VTM Decoder Version 24.0 [Mac OS X][64 bit]'\n"
+    )
+    fake.chmod(0o755)
+
+    from video_analyzer.adapters.vtm import blockdata
+
+    monkeypatch.setattr(blockdata, "find_decoder", lambda path=None: fake)
+
+    reg = probe()
+    tool = reg.tools["vtm-decoder"]
+    assert tool.availability is Availability.PROBE_FAILED
+    assert "ENABLE_TRACING" in tool.detail_zh
+    assert not reg.has(Capability.VVC_BLOCKS)
+
+
+def test_non_vtm_executable_is_probe_failed(monkeypatch, tmp_path):
+    """路径指向的不是 VTM 时报 probe_failed。"""
+    fake = tmp_path / "DecoderApp"
+    fake.write_text("#!/bin/sh\necho 'ENABLE_TRACING but not vtm'\n")
+    fake.chmod(0o755)
+
+    from video_analyzer.adapters.vtm import blockdata
+
+    monkeypatch.setattr(blockdata, "find_decoder", lambda path=None: fake)
+
+    reg = probe()
+    assert reg.tools["vtm-decoder"].availability is Availability.PROBE_FAILED
+    assert not reg.has(Capability.VVC_BLOCKS)

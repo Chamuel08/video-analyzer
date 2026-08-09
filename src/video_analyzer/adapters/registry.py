@@ -63,6 +63,15 @@ class Capability(str, Enum):
     与 CSV 导出不可用（章程 IV.2）。
     """
 
+    VVC_BLOCKS = "vvc_blocks"
+    """VVC 逐块信息（QTMT 划分深度/PredMode/QP/MV 等）。
+    需**开了 ENABLE_TRACING** 的 VTM DecoderApp。
+
+    ⚠️ 即便可用，含 IBC/Palette 的码流仍取不到数 —— 那是 VTM
+    自身的缺陷（research §8.1），属逐帧的数据可用性，不是工具可用性，
+    故不在此处表达，由 adapter 在取数时如实报告。
+    """
+
 
 CAPABILITY_LABELS_ZH: dict[Capability, str] = {
     Capability.SYNTAX: "语法层分析",
@@ -73,6 +82,7 @@ CAPABILITY_LABELS_ZH: dict[Capability, str] = {
     Capability.HEVC_BLOCKS: "HEVC 逐块信息",
     Capability.HEVC_BLOCK_QP: "HEVC 逐块 QP",
     Capability.AV1_BLOCKS: "AV1 逐块信息",
+    Capability.VVC_BLOCKS: "VVC 逐块信息",
 }
 
 
@@ -279,6 +289,78 @@ def _probe_libaom_inspect() -> ToolInfo:
     )
 
 
+_VTM_VERSION_RE = re.compile(r"VTM\s+Decoder\s+Version\s+(\S+)")
+
+
+def _probe_vtm() -> ToolInfo:
+    """探测 VTM 的 DecoderApp（VVC 逐块分析用）。
+
+    子进程形态（同 libaom inspect）。与它不同的是**必须验证
+    tracing 是否编入** —— 未开 `ENABLE_TRACING` 的 VTM 跑得通
+    但不产出任何统计，逐块分析会静默失败（research §8.2）。
+    `--help` 的版本横幅同时给出版本号与 `[ENABLE_TRACING]` 标记，
+    一次调用即可两项都验。
+    """
+    from video_analyzer.adapters.vtm import blockdata
+
+    try:
+        path = blockdata.find_decoder()
+    except blockdata.VtmUnavailable as exc:
+        return ToolInfo(
+            name="vtm-decoder",
+            path=None,
+            version=None,
+            availability=Availability.TOOL_MISSING,
+            detail_zh=exc.message_zh,
+        )
+
+    try:
+        proc = subprocess.run(
+            [str(path), "--help"],
+            capture_output=True, text=True, timeout=20, check=False,
+        )
+    except (OSError, subprocess.SubprocessError) as exc:
+        return ToolInfo(
+            name="vtm-decoder",
+            path=str(path),
+            version=None,
+            availability=Availability.PROBE_FAILED,
+            detail_zh=f"无法启动 DecoderApp：{exc}",
+        )
+
+    banner = proc.stdout + proc.stderr
+    m = _VTM_VERSION_RE.search(banner)
+    version = m.group(1) if m else None
+
+    if "ENABLE_TRACING" not in banner:
+        return ToolInfo(
+            name="vtm-decoder",
+            path=str(path),
+            version=version,
+            availability=Availability.PROBE_FAILED,
+            detail_zh=(
+                "该 VTM 未开启 ENABLE_TRACING，无法产出 block statistics"
+                "（跑得通但无输出）。请用 scripts/build_vtm.sh 重新构建。"
+            ),
+        )
+
+    if version is None:
+        return ToolInfo(
+            name="vtm-decoder",
+            path=str(path),
+            version=None,
+            availability=Availability.PROBE_FAILED,
+            detail_zh="未识别出 VTM 版本横幅，可能不是 VTM 的 DecoderApp",
+        )
+
+    return ToolInfo(
+        name="vtm-decoder",
+        path=str(path),
+        version=version,
+        availability=Availability.AVAILABLE,
+    )
+
+
 def _probe_ffmpeg_tool(name: str) -> ToolInfo:
     path = shutil.which(name)
     if path is None:
@@ -316,6 +398,7 @@ def probe() -> Registry:
     tools["pyav"] = _probe_pyav()
     tools["libde265"] = _probe_libde265()
     tools["libaom-inspect"] = _probe_libaom_inspect()
+    tools["vtm-decoder"] = _probe_vtm()
 
     caps: dict[Capability, CapabilityStatus] = {
         # 语法层是自研实现，恒可用 —— 这正是章程 II 分层的收益
@@ -429,6 +512,24 @@ def probe() -> Registry:
             availability=aom.availability,
             provider=None,
             reason_zh=aom.detail_zh,
+        )
+    )
+
+    # VVC 逐块能力：VTM 的 DecoderApp（子进程 + 文本 trace）。
+    # 与前三者同样独立 —— 缺 VTM 时 VVC 的语法层与 40+ 项工具识别照常可用
+    vtm = tools["vtm-decoder"]
+    caps[Capability.VVC_BLOCKS] = (
+        CapabilityStatus(
+            capability=Capability.VVC_BLOCKS,
+            availability=Availability.AVAILABLE,
+            provider=f"VTM {vtm.version}",
+        )
+        if vtm.ok
+        else CapabilityStatus(
+            capability=Capability.VVC_BLOCKS,
+            availability=vtm.availability,
+            provider=None,
+            reason_zh=vtm.detail_zh,
         )
     )
 

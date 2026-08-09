@@ -245,8 +245,9 @@ class AnalysisSession:
         """按 codec 选逐块数据来源。
 
         H.264 走 FFmpeg side data（子进程 + PyAV），
-        HEVC 走 libde265（进程内 C API）—— 形态完全不同但满足同一协议
-        （v0.2 SC-206 的检验点）。
+        HEVC 走 libde265（进程内 C API），AV1 走 libaom inspect（子进程 JSON），
+        VVC 走 VTM 的 VTMBMS trace（子进程文本）—— 四种形态完全不同
+        但满足同一协议（v0.2 SC-206 的检验点，v0.4 第三次检验）。
         """
         if self._blocks_provider is not None:
             return self._blocks_provider
@@ -282,6 +283,17 @@ class AnalysisSession:
             self._blocks_provider = LibaomBlockDataProvider(
                 self.es.data_path, width=width, height=height
             )
+            return self._blocks_provider
+
+        if codec == "vvc":
+            from video_analyzer.adapters.vtm.blockdata import (
+                VtmBlockDataProvider,
+                available as vtm_available,
+            )
+
+            if not vtm_available():
+                return None
+            self._blocks_provider = VtmBlockDataProvider(self.es.data_path)
             return self._blocks_provider
 
         from video_analyzer.adapters.ffmpeg.blockdata import (

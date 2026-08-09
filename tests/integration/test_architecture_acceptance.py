@@ -75,21 +75,41 @@ def test_adapter_protocol_has_no_subprocess_concepts():
 
 
 def test_both_block_providers_satisfy_protocol():
-    """两个形态完全不同的 provider 满足同一协议。
+    """四个形态完全不同的 provider 满足同一协议。
 
     * FFmpeg —— 子进程 + PyAV 读 side data
     * libde265 —— 进程内 ctypes C API
+    * libaom inspect —— 子进程 + JSON
+    * VTM —— 子进程 + VTMBMS 文本 trace
 
     这是 v0.1「adapter 不能假定子进程形态」那条约束的兑现。
     """
     from video_analyzer.adapters.base import BlockDataProvider
     from video_analyzer.adapters.ffmpeg.blockdata import FfmpegBlockDataProvider
+    from video_analyzer.adapters.libaom.blockdata import LibaomBlockDataProvider
     from video_analyzer.adapters.libde265.blockdata import Libde265BlockDataProvider
+    from video_analyzer.adapters.vtm.blockdata import VtmBlockDataProvider
 
-    for cls in (FfmpegBlockDataProvider, Libde265BlockDataProvider):
+    for cls in (
+        FfmpegBlockDataProvider,
+        Libde265BlockDataProvider,
+        LibaomBlockDataProvider,
+        VtmBlockDataProvider,
+    ):
         inst = cls(Path("/dev/null"))
         assert isinstance(inst, BlockDataProvider), f"{cls.__name__} 不满足协议"
         assert inst.codec, f"{cls.__name__} 未声明 codec"
+
+
+def test_vvc_dual_tree_api_stays_out_of_protocol():
+    """双树取数**不得**进 BlockDataProvider 协议（SC-206）。
+
+    `get_chroma_blocks` 是 VVC 独有的概念 —— 进协议会让其余三个
+    标准背上一个空实现。上层按 codec 判断是否调用。
+    """
+    from video_analyzer.adapters.base import BlockDataProvider
+
+    assert not hasattr(BlockDataProvider, "get_chroma_blocks")
 
 
 # ============================================ SC-204：改动局部化
