@@ -165,6 +165,47 @@ def test_cache_respects_item_limit(fixture_path):
     assert len(s._frame_cache) <= s.config.cache.max_frames
 
 
+@pytest.mark.xfail(
+    reason="v0.5 待修：provider 自持无界缓存，绕过 session 的 LRU",
+    strict=True,
+)
+def test_provider_cache_respects_session_limit(fixture_path):
+    """**已知缺陷（v0.5 修）**：逐块 provider 的缓存不受 session LRU 约束。
+
+    四个 adapter 都各自持有 `dict[int, BlockInfoSet]`，位于
+    `session._block_cache` 之下 —— session 淘汰后 provider 仍握着
+    全部帧，`max_block_sets` 形同虚设。
+
+    实测推算（每 BlockInfo 约 1.1 KB）：UHD / 300 帧全缓存需 7.4 GB，
+    而 SC-009 的上限是 2 GB。VVC 只是单帧数据量最大、先暴露出来。
+
+    **strict xfail**：修好后此测试会「意外通过」而报错，
+    提醒同步删掉这个标记 —— 比留一句 TODO 可靠。
+    """
+    from video_analyzer.core.config import CacheConfig, Config
+
+    cfg = Config(cache=CacheConfig(max_block_sets=2))
+    s = AnalysisSession.open(
+        fixture_path("basic.mp4"),
+        config=cfg,
+        es_out=Path(tempfile.mkdtemp()) / "e.h264",
+    )
+    s.build_index()
+    for i in range(min(8, s.frame_count)):
+        s.blocks(i)
+
+    provider = s._blocks_provider
+    held = sum(
+        len(v)
+        for k, v in vars(provider or object()).items()
+        if k.endswith("cache") and isinstance(v, dict)
+    )
+    assert held <= cfg.cache.max_block_sets, (
+        f"provider 持有 {held} 帧，超过 session 上限 "
+        f"{cfg.cache.max_block_sets} —— LRU 被绕过"
+    )
+
+
 def test_cache_respects_byte_limit(fixture_path):
     """字节上限生效 —— 这是 SC-009 的机制保证。"""
     from video_analyzer.core.config import CacheConfig, Config

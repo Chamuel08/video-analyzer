@@ -16,6 +16,41 @@
 | v0.2 | [`002-hevc-analysis`](002-hevc-analysis/) | HEVC/H.265：CTU 四叉树、SAO、参数集三级；libde265 逐块 | **已完成** |
 | v0.3 | [`003-av1-analysis`](003-av1-analysis/) | AV1：OBU 语法、superblock、CDEF/LR/Film Grain；libaom inspect 逐块 | **P0–P6 全部完成** |
 | v0.4 | [`004-vvc-analysis`](004-vvc-analysis/) | VVC/H.266：QTMT 划分、ALF/LMCS/MIP/Affine；VTM VTMBMS 逐块 | ✅ P0–P8 完成 |
+| v0.5 | `005-large-stream-memory` | 大流内存治理：逐块缓存下沉到统一 LRU、按帧取数、UHD 长流可用 | Planned |
+
+### v0.5 范围：大流内存治理
+
+四标准覆盖已完成，v0.5 不加标准，**补一处四个 adapter 共有的缺陷**。
+
+**问题**：`AnalysisSession` 的逐块 LRU 上限是 96 帧
+（`config.cache.max_block_sets`），但**四个 adapter 各自还持有无界的
+`dict[int, BlockInfoSet]`** —— session 淘汰后 provider 仍握着全部帧，
+LRU 形同虚设。VTM 的 provider 更有三个这样的字典
+（亮度 / 色度 / 几何）。
+
+**实测推算**（基于 `vvc_qtmt.266`：2168 个 `BlockInfo` 占 2.3 MB，
+每个约 1.1 KB；UHD 面积是该 fixture 的 108 倍）：
+
+| 分辨率 / 帧数 | 全缓存内存 |
+|---|---|
+| 320x240 / 10 帧（当前 fixture） | 2.3 MB |
+| UHD / 10 帧 | 247 MB |
+| **UHD / 300 帧** | **7.4 GB** |
+| UHD / 3000 帧 | 74 GB |
+
+**SC-009 的上限是 2 GB**（连续浏览 500 帧后常驻内存），
+故 UHD 长流在当前实现下必然超标 —— 这不是 VVC 特有，
+四个标准都有，只是 VVC 的单帧数据量最大先暴露出来。
+
+预期范围：
+
+1. **逐块缓存下沉**：provider 不再自持无界 dict，
+   缓存交给 session 的统一 LRU（或 provider 用有界 LRU）
+2. **VTM 改按帧取数**：`--TraceRule` 的 `poc==N` 通路已实测可行
+   （[research §8.2](004-vvc-analysis/research.md)），
+   代价是每帧一次全流解码 —— 需与「一次解码填全部帧」做实测权衡，
+   可能按流规模自动切换
+3. **SC-009 扩展到四标准的 UHD 长流**，当前只在 H.264 上验过
 
 ## 逐块数据来源（决定各版本工程量）
 
@@ -198,17 +233,27 @@ v0.2–v0.4 除交付各自标准的分析能力外，各自检验 v0.1 的一�
 |---|---|---|
 | v0.2 HEVC | 0 | 0 |
 | v0.3 AV1 | 0 | 0 |
-| **v0.4 VVC** | **325（超预算）** | 0 |
+| **v0.4 VVC** | **219（超 19 行）** | 0 |
 
-⚠️ **v0.4 破了这条指标**，如实记录而非调整口径 ——
-归因与决定见 [plan 的 Complexity Tracking](004-vvc-analysis/plan.md#complexity-tracking)。
-要点：325 行里**没有一行是 `if codec == "vvc"`**（`gui/` 的 codec
-字面量仍为 0，新能力用 `hasattr` 分发），超预算的原因是
-**VVC 引入了前三个标准没有的图元类型与树结构**（GPM/Affine/双树），
-这类扩展必然落在 `models/` + `overlay_builder` + `gui/`。
-结论是 200 行阈值基于「新标准只增 adapter 与 syntax」的假设，
-该假设对 HEVC/AV1 成立、对 VVC 不成立；真正该守的是
-codec 字面量不增长，已由 `test_core_dispatches_new_capabilities_by_hasattr_not_codec` 锁住。
+⚠️ **v0.4 略超这条指标**，如实记录而非调整口径 ——
+归因与决定见 [plan 的 Complexity Tracking](004-vvc-analysis/plan.md#complexity-tracking)。三点要点：
+
+1. **记账先修正**：初次统计 325 行，其中 `tools_panel` 的 106 行是
+   「分类折叠 + 搜索」这一**通用能力**（对 H.264 的 20 项同样生效，
+   是补 v0.1 的欠账），算进「VVC 导致的改动」属记账错误。剔除后 219 行。
+2. **219 行里没有一行是 `if codec == "vvc"`** —— `gui/` 的 codec
+   字面量四版恒为 0，新能力用 `hasattr` 分发。超预算的原因是
+   VVC 引入了前三个标准没有的**图元类型与树结构**（GPM/Affine/双树），
+   而 v0.1 预留的三个图元刚好够用、渲染层零改动 ——
+   **抽象通过了 ROADMAP 给 v0.4 定的那项检验**。
+3. **不做插件式重构，理由是扩展轴已封闭**：本表下方「明确不做」
+   列明四标准覆盖是终点，没有第五个标准。插件式注册的唯一收益
+   （`overlay_builder` 不随标准增长）已无对象。
+
+真正该守的是 codec 字面量不增长，已由
+`test_core_dispatches_new_capabilities_by_hasattr_not_codec` 用 AST 锁住。
+行数只是该指标的代理 —— 200 行阈值基于「新标准只增 adapter 与 syntax」
+的假设，对 HEVC/AV1 成立、对引入新图元类型的 VVC 不成立。
 
 ## 跨版本不变量
 
