@@ -24,6 +24,7 @@ from pathlib import Path
 
 import numpy as np
 
+from video_analyzer.models.cache import LruCache
 from video_analyzer.models.blocks import (
     BlockInfo,
     BlockInfoSet,
@@ -148,6 +149,13 @@ def _mb_type_from_mvs(has_mv: bool, is_intra_frame: bool) -> MbType:
     return MbType.INTER_16X16 if has_mv else MbType.UNKNOWN
 
 
+def _frame_blocks_sizeof(fb: "_FrameBlocks") -> int:
+    """`_FrameBlocks` 的字节数 —— numpy 数组可精确实算。"""
+    return sum(
+        int(a.nbytes) for a in (fb.blocks, fb.mvs) if a is not None
+    )
+
+
 class FfmpegBlockDataProvider:
     """H.264 逐块数据来源。实现 adapters.base.BlockDataProvider 协议。"""
 
@@ -155,7 +163,15 @@ class FfmpegBlockDataProvider:
 
     def __init__(self, es_path: Path) -> None:
         self._path = es_path
-        self._cache: dict[int, _FrameBlocks] = {}
+        # 有界 LRU（v0.5）。这里缓存的是**原始 numpy side data**
+        # 而非 BlockInfoSet，故单帧远小于其余三个 adapter
+        # （实测 1080p 300 帧仅 4MB），但仍随流长度增长，故一并设界。
+        # 字节按 numpy 的 nbytes 实算 —— 不必用 block_set_sizeof 的估值。
+        self._cache: LruCache[int, _FrameBlocks] = LruCache(
+            max_items=256,
+            max_bytes=64 * 1024 * 1024,
+            sizeof=_frame_blocks_sizeof,
+        )
         self._scanned_upto = -1
 
     def get_blocks(self, es, frame_number: int) -> BlockInfoSet:
@@ -182,8 +198,9 @@ class FfmpegBlockDataProvider:
     # ------------------------------------------------------------ 内部
 
     def _frame_data(self, frame_number: int) -> _FrameBlocks | None:
-        if frame_number in self._cache:
-            return self._cache[frame_number]
+        hit = self._cache.get(frame_number)
+        if hit is not None:
+            return hit
         self._scan(upto=frame_number)
         return self._cache.get(frame_number)
 
@@ -212,7 +229,7 @@ class FfmpegBlockDataProvider:
             for i, frame in enumerate(container.decode(stream)):
                 if i in self._cache:
                     continue
-                self._cache[i] = _extract(frame)
+                self._cache.put(i, _extract(frame))
                 self._scanned_upto = max(self._scanned_upto, i)
                 if i >= upto:
                     break

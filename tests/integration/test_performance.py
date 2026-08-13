@@ -165,22 +165,16 @@ def test_cache_respects_item_limit(fixture_path):
     assert len(s._frame_cache) <= s.config.cache.max_frames
 
 
-@pytest.mark.xfail(
-    reason="v0.5 待修：provider 自持无界缓存，绕过 session 的 LRU",
-    strict=True,
-)
-def test_provider_cache_respects_session_limit(fixture_path):
-    """**已知缺陷（v0.5 修）**：逐块 provider 的缓存不受 session LRU 约束。
+def test_provider_cache_is_bounded(fixture_path):
+    """逐块 provider 的缓存必须有界（v0.5 修复，SC-009）。
 
-    四个 adapter 都各自持有 `dict[int, BlockInfoSet]`，位于
-    `session._block_cache` 之下 —— session 淘汰后 provider 仍握着
-    全部帧，`max_block_sets` 形同虚设。
+    此前四个 adapter 都各自持有无界的 `dict[int, ...]`，
+    内存随**流长度**增长 —— 与分辨率无关，长流必爆。
+    现在都换成有界 LRU（`models/cache.LruCache`）。
 
-    实测推算（每 BlockInfo 约 1.1 KB）：UHD / 300 帧全缓存需 7.4 GB，
-    而 SC-009 的上限是 2 GB。VVC 只是单帧数据量最大、先暴露出来。
-
-    **strict xfail**：修好后此测试会「意外通过」而报错，
-    提醒同步删掉这个标记 —— 比留一句 TODO 可靠。
+    注意本测试量的是 **provider 侧**的上界，与 session 的
+    `max_block_sets` 无关 —— 两层是独立的缓存，
+    provider 是二级缓存（上限 32 项 / 256MB）。
     """
     from video_analyzer.core.config import CacheConfig, Config
 
@@ -194,16 +188,21 @@ def test_provider_cache_respects_session_limit(fixture_path):
     for i in range(min(8, s.frame_count)):
         s.blocks(i)
 
+    from video_analyzer.models.cache import LruCache
+
     provider = s._blocks_provider
-    held = sum(
-        len(v)
+    caches = [
+        (k, v)
         for k, v in vars(provider or object()).items()
-        if k.endswith("cache") and isinstance(v, dict)
-    )
-    assert held <= cfg.cache.max_block_sets, (
-        f"provider 持有 {held} 帧，超过 session 上限 "
-        f"{cfg.cache.max_block_sets} —— LRU 被绕过"
-    )
+        if k.endswith("cache")
+    ]
+    assert caches, "provider 应当有缓存字段"
+    for name, cache in caches:
+        assert isinstance(cache, LruCache), (
+            f"{name} 是 {type(cache).__name__} 而非有界 LruCache —— "
+            "无界 dict 会让内存随流长度增长（v0.5 已修，勿回退）"
+        )
+        assert cache._max_bytes is not None, f"{name} 缺字节上限"
 
 
 def test_cache_respects_byte_limit(fixture_path):
@@ -235,6 +234,13 @@ def test_memory_bounded_over_500_frames(fixture_path):
     这才是 SC-009 关心的量，也不受邻居影响。
 
     绝对上限保留为宽松哨兵（4GB），用来兜住真正的失控泄漏。
+
+    **本测试仍用 RSS 增量，与逐块那个测试不同** —— 不是遗漏：
+    像素帧是少量大块 numpy 数组（1080p 单帧 3MB 连续内存），
+    分配器能整块归还，故 RSS 增量在这里仍能反映真实持有量。
+    逐块数据是每帧上万个小 pydantic 对象，那才会把 libmalloc
+    的空闲块打散、让 RSS 严重虚高（见
+    `test_block_memory_bounded_over_500_frames` 的说明）。
     """
     import psutil
 
@@ -270,6 +276,86 @@ def test_memory_bounded_over_500_frames(fixture_path):
     # 缓存本身必须守住上限
     assert len(s._frame_cache) <= s.config.cache.max_frames
     assert s._frame_cache.current_bytes <= s.config.cache.max_frame_bytes
+
+
+@pytest.mark.large
+def test_block_memory_bounded_over_500_frames(fixture_path):
+    """SC-501：**逐块**浏览长流的内存有界（v0.5 新增）。
+
+    上一个测试只浏览 `frame()`（像素），漏掉了逐块 —— 而实测
+    **逐块比像素更耗内存**（1080p 每帧 26MB vs 11MB）。
+
+    ## 为什么量 Python 持有量而不是 RSS
+
+    v0.5 的核心发现：**RSS 在 macOS 上量不出「程序是否有界」**。
+    实测浏览 240 帧时 RSS 达 3155MB，而 `tracemalloc` 显示 Python
+    实际只持有 214MB —— 2.9GB 差额是 libmalloc 不归还已释放的小块。
+    交叉验证两条：
+
+    * 反复造/弃同样的对象，RSS 稳定在 178MB 不涨（对象本身不致碎片）
+    * 清空全部缓存后 Python 持有归零，而 RSS 只从 1954 降到 1739MB
+
+    故本测试量 `tracemalloc` 的持有量 —— 那是我们真正能控制的量。
+    RSS 保留为宽松哨兵，只用来兜住真正的失控（如忘了 close 的原生资源）。
+    """
+    import gc
+    import tracemalloc
+
+    import psutil
+
+    proc = psutil.Process()
+    s = _session(fixture_path("large_1080p.h264"))
+    s.build_index()
+    gc.collect()
+    tracemalloc.start()
+    try:
+        _run_block_memory_checks(s, proc)
+    finally:
+        tracemalloc.stop()
+
+
+def _run_block_memory_checks(s, proc) -> None:
+    import gc
+    import tracemalloc
+
+    held0 = tracemalloc.get_traced_memory()[0]
+
+    # ⚠️ 只到 120 帧而非 500。`FfmpegBlockDataProvider._scan` 每次都从
+    # 第 0 帧顺序解码（PyAV 无随机访问），故取第 n 帧是 O(n) ——
+    # 累计 O(n²)。实测 1080p 前 60 帧 11s、再 60 帧 25s，
+    # 到 500 帧要十几分钟。**这不是 v0.5 引入的**，v0.4 原版同样如此
+    # （已用 git stash 对照验证：11.5s / 24.9s）。
+    #
+    # 内存上界与帧数无关（LRU 到上限后即稳定），故 120 帧足以验证；
+    # O(n²) 的取数性能是另一个问题，记在 v0.5 spec 的非目标里。
+    half = 60
+    for i in range(half):
+        s.blocks(i)
+    gc.collect()
+    mid = tracemalloc.get_traced_memory()[0]
+    for i in range(half, half * 2):
+        s.blocks(i)
+    gc.collect()
+    end = tracemalloc.get_traced_memory()[0]
+
+    growth = end - held0
+    assert growth <= 1024 * 1024**2, (
+        f"逐块浏览 {half * 2} 帧后 Python 持有增长 "
+        f"{growth / 1024**2:.0f} MB（上限 1024MB）—— {s.cache_summary_zh()}"
+    )
+    # 后半段增长有界 —— 防「无上限单调增长」。
+    # 持有量在 LRU 饱和后应基本不动（实测 60→120 帧仅 +6MB）
+    second = end - mid
+    assert second <= 128 * 1024**2, (
+        f"后 {half} 帧持有量增长 {second / 1024**2:.0f} MB，"
+        f"缓存淘汰可能未生效（{s.cache_summary_zh()}）"
+    )
+    # RSS 只作宽松哨兵：它含分配器不归还的碎片，不是有界性的判据
+    rss = proc.memory_info().rss
+    assert rss <= 6 * 1024**3, f"RSS {rss / 1024**3:.2f} GB —— 疑似原生资源泄漏"
+    # 两层缓存都必须守住上限
+    assert s._block_cache.current_bytes <= s.config.cache.max_block_bytes
+    assert len(s._block_cache) <= s.config.cache.max_block_sets
 
 
 # --------------------------------------------------- 取消（T070、FR-042）

@@ -117,3 +117,40 @@ class LruCache(Generic[K, V]):
 def numpy_frame_sizeof(frame) -> int:
     """DecodedFrame 的字节数估算 —— 各平面 nbytes 之和。"""
     return sum(int(p.nbytes) for p in getattr(frame, "planes", ()) or ())
+
+
+BLOCK_INFO_BYTES = 3300
+"""单个 ``BlockInfo``（含其 ``MotionVector``）的内存估算。
+
+pydantic 的每个实例带一个 `__dict__`（464 B）和一个
+`__pydantic_fields_set__` 集合（216 B）——**光容器开销就 752 B**。
+1080p 的块平均带 1.4 个 MV，故实测每块 3228 B，取 3300 B。
+
+⚠️ **量法很容易搞错，v0.5 期间错了三次**：
+
+| 量法 | 得数 | 问题 |
+|---|---|---|
+| `pickle.dumps` | 2600 B | ❌ 序列化尺寸不含对象开销 |
+| (RSS − 基线) ÷ 块数 | 15512 B | ❌ 高 5 倍 —— 把分配器碎片算进了对象头上 |
+| **`tracemalloc` 增量 ÷ 块数** | **3228 B** | ✅ 只算 Python 真正持有的 |
+
+**RSS 不能用来标定这个常数**：macOS 的 libmalloc 不归还已释放的
+小块，浏览 240 帧后 RSS 达 3155MB 而 Python 实际只持有 214MB。
+那 2.9GB 差额是分配器行为，与本常数无关 —— 用它标定会让常数虚高
+5 倍，进而把缓存上限压到「UHD 只能存 1 帧」（v0.5 真实发生过）。
+
+估算而非精确测量是有意的：`sys.getsizeof` 不递归，
+真实递归遍历每次 put 都要走一遍全部块，代价比省下的内存更大。
+"""
+
+
+def block_set_sizeof(blocks) -> int:
+    """``BlockInfoSet`` 的字节数估算。
+
+    **v0.5 的核心修复**：此前 `_block_cache` 的 `sizeof` 是返回 0 的
+    lambda 且 `max_bytes=None`，故 96 项无论多大都不淘汰 ——
+    实测 1080p 浏览 150 帧后该缓存独占 2.1GB（清空即释放），
+    是超 SC-009 的主因。
+    """
+    n = len(getattr(blocks, "blocks", ()) or ())
+    return n * BLOCK_INFO_BYTES

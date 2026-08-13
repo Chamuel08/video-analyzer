@@ -17,6 +17,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 from pathlib import Path
 
+from video_analyzer.models.cache import LruCache, block_set_sizeof
 from video_analyzer.models.blocks import (
     BlockInfo,
     BlockInfoSet,
@@ -129,13 +130,18 @@ class Libde265BlockDataProvider:
     def __init__(self, es_path: Path, *, library_path: Path | None = None) -> None:
         self._path = es_path
         self._library_path = library_path
-        self._cache: dict[int, BlockInfoSet] = {}
+        # 有界 LRU（v0.5）：此前是无界 dict，内存随**流长度**增长。
+        # 见 models/cache.py 的 block_set_sizeof。
+        self._cache: LruCache[int, BlockInfoSet] = LruCache(
+            max_items=16, max_bytes=384 * 1024 * 1024, sizeof=block_set_sizeof
+        )
         self._scanned = False
 
     def get_blocks(self, es, frame_number: int) -> BlockInfoSet:
         """取指定帧的逐块信息。不可用时返回 unavailable 而非抛异常。"""
-        if frame_number in self._cache:
-            return self._cache[frame_number]
+        hit = self._cache.get(frame_number)
+        if hit is not None:
+            return hit
         try:
             self._scan_to(frame_number)
         except Exception as exc:  # noqa: BLE001
@@ -149,13 +155,10 @@ class Libde265BlockDataProvider:
             message = getattr(exc, "message_zh", None) or f"逐块提取失败：{exc}"
             return BlockInfoSet.unavailable(frame_number, state, message)
 
-        return self._cache.get(
+        return self._cache.get(frame_number) or BlockInfoSet.unavailable(
             frame_number,
-            BlockInfoSet.unavailable(
-                frame_number,
-                AvailabilityState.UNAVAILABLE_NOT_LOADED,
-                "该帧未产出逐块数据（可能超出流长度）",
-            ),
+            AvailabilityState.UNAVAILABLE_NOT_LOADED,
+            "该帧未产出逐块数据（可能超出流长度）",
         )
 
     # ------------------------------------------------------------ 内部
@@ -166,8 +169,12 @@ class Libde265BlockDataProvider:
         libde265 是顺序解码器，没有随机访问 —— 与 v0.1 的 PyAV
         逐块提取策略一致（顺便缓存前面的帧）。
         """
-        if self._scanned or target in self._cache:
+        if target in self._cache:
             return
+        # ⚠️ 不再用 `self._scanned` 短路（v0.5）：缓存现在是有界的，
+        # 全流扫过一遍后目标帧仍可能已被淘汰 —— 那时必须重扫，
+        # 否则会把「被淘汰」误报成「该帧无数据」。
+        # `_scanned` 保留仅作诊断用。
 
         from video_analyzer.adapters.libde265 import bindings
 
@@ -191,7 +198,7 @@ class Libde265BlockDataProvider:
                         break
                     continue
                 empty_streak = 0
-                self._cache[frame_no] = self._extract(lib, img, frame_no)
+                self._cache.put(frame_no, self._extract(lib, img, frame_no))
                 frame_no += 1
                 if frame_no > target:
                     break

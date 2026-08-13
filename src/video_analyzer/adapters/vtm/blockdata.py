@@ -28,6 +28,7 @@ from video_analyzer.adapters.vtm.vtmbms import (
     group_by_block,
     parse_file,
 )
+from video_analyzer.models.cache import LruCache, block_set_sizeof
 from video_analyzer.models.blocks import (
     AffineMotion,
     BlockInfo,
@@ -171,6 +172,22 @@ TRUNCATION_NOTE = (
     "VTM 的统计输出在此帧中断，故本帧数据不完整 —— 不作为有效数据用。"
 )
 
+PROVIDER_CACHE_ITEMS = 32
+PROVIDER_CACHE_BYTES = 384 * 1024 * 1024
+"""provider 侧二级缓存的上限（v0.5）。
+
+比 session 的 512MB 小 —— provider 是二级缓存，
+session 的 LRU 才是主缓存，两层都放满会重复占用。
+"""
+
+
+def _block_lru() -> "LruCache[int, BlockInfoSet]":
+    return LruCache(
+        max_items=PROVIDER_CACHE_ITEMS,
+        max_bytes=PROVIDER_CACHE_BYTES,
+        sizeof=block_set_sizeof,
+    )
+
 
 class VtmBlockDataProvider:
     """VVC 逐块数据来源（VTM 的 VTMBMS trace）。"""
@@ -180,10 +197,14 @@ class VtmBlockDataProvider:
     def __init__(self, es_path: Path, decoder: Path | None = None) -> None:
         self.es_path = Path(es_path)
         self._decoder_override = decoder
-        self._cache: dict[int, BlockInfoSet] = {}
-        self._chroma_cache: dict[int, BlockInfoSet] = {}
+        # **有界 LRU 而非无界 dict**（v0.5）：此前一次全流解码会把
+        # 全部帧的 BlockInfoSet 永久留住，内存随**流长度**增长
+        # （与分辨率无关，长流必爆）。字节上限按 session 的一半给 ——
+        # provider 只是二级缓存，session 的 LRU 才是主缓存。
+        self._cache: LruCache[int, BlockInfoSet] = _block_lru()
+        self._chroma_cache: LruCache[int, BlockInfoSet] = _block_lru()
         """色度树的块（双树时与亮度划分不同）。见 get_chroma_blocks。"""
-        self._geo_cache: dict[int, BlockInfoSet] = {}
+        self._geo_cache: LruCache[int, BlockInfoSet] = _block_lru()
         """`_ALL` 通道的块（含 GPM 图元）。见 get_geometry。
 
         与 `_cache` 分开：两条通道互斥，是两次独立解码的产物。
@@ -191,8 +212,9 @@ class VtmBlockDataProvider:
         """
 
     def get_blocks(self, es, frame_number: int) -> BlockInfoSet:
-        if frame_number in self._cache:
-            return self._cache[frame_number]
+        hit = self._cache.get(frame_number)
+        if hit is not None:
+            return hit
         try:
             result = self._extract(frame_number)
         except VtmUnavailable as exc:
@@ -213,7 +235,7 @@ class VtmBlockDataProvider:
                 AvailabilityState.UNAVAILABLE_DECODE_FAILED,
                 f"逐块提取失败：{exc}",
             )
-        self._cache[frame_number] = result
+        self._cache.put(frame_number, result)
         return result
 
     def get_chroma_blocks(self, es, frame_number: int) -> BlockInfoSet:
@@ -226,15 +248,14 @@ class VtmBlockDataProvider:
         帧内切片启用双树时（`sps_qtbtt_dual_tree_intra_flag=1`），
         色度的划分与亮度不同；帧间切片共用一棵树，此时返回空集。
         """
-        if frame_number not in self._chroma_cache:
+        hit = self._chroma_cache.get(frame_number)
+        if hit is None:
             self.get_blocks(es, frame_number)  # 一次提取填两个缓存
-        return self._chroma_cache.get(
+            hit = self._chroma_cache.get(frame_number)
+        return hit or BlockInfoSet.unavailable(
             frame_number,
-            BlockInfoSet.unavailable(
-                frame_number,
-                AvailabilityState.UNAVAILABLE_NOT_LOADED,
-                "该帧无色度树数据（未启用双树，或提取失败）",
-            ),
+            AvailabilityState.UNAVAILABLE_NOT_LOADED,
+            "该帧无色度树数据（未启用双树，或提取失败）",
         )
 
     def get_geometry(self, es, frame_number: int) -> BlockInfoSet:
@@ -251,8 +272,9 @@ class VtmBlockDataProvider:
         Affine 在两条通道都有输出，故只要 Affine 的话 `get_blocks`
         就够了 —— 本方法是为 GPM 而存在。
         """
-        if frame_number in self._geo_cache:
-            return self._geo_cache[frame_number]
+        hit = self._geo_cache.get(frame_number)
+        if hit is not None:
+            return hit
         try:
             result = self._extract(frame_number, channel=CHANNEL_ALL)
         except VtmUnavailable as exc:
@@ -273,7 +295,7 @@ class VtmBlockDataProvider:
                 AvailabilityState.UNAVAILABLE_DECODE_FAILED,
                 f"几何图元提取失败：{exc}",
             )
-        self._geo_cache[frame_number] = result
+        self._geo_cache.put(frame_number, result)
         return result
 
     def _extract(self, frame_number: int, *, channel: str = CHANNEL) -> BlockInfoSet:
@@ -351,14 +373,14 @@ class VtmBlockDataProvider:
             # 协议不得为某个标准改动）。色度树经 get_chroma_blocks 取，
             # 供 P7 的双树分量切换用。
             if channel != CHANNEL_ALL:
-                self._chroma_cache[idx] = _to_block_info_set(
-                    idx, poc, header, records, chroma=True
+                self._chroma_cache.put(
+                    idx, _to_block_info_set(idx, poc, header, records, chroma=True)
                 )
             luma = _to_block_info_set(idx, poc, header, records, chroma=False)
             if idx == frame_number:
                 result = luma
             else:
-                luma_cache[idx] = luma
+                luma_cache.put(idx, luma)
 
         if result is None:  # 不该发生（前面已查过范围与截断）
             return BlockInfoSet.unavailable(

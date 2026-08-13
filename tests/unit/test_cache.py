@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import pytest
 
-from video_analyzer.core.cache import LruCache
+from video_analyzer.models.cache import LruCache
 
 
 def test_get_returns_none_on_miss():

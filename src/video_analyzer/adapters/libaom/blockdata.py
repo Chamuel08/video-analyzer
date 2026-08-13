@@ -24,6 +24,7 @@ import subprocess
 from dataclasses import dataclass, field
 from pathlib import Path
 
+from video_analyzer.models.cache import LruCache, block_set_sizeof
 from video_analyzer.models.blocks import (
     BlockInfo,
     BlockInfoSet,
@@ -226,13 +227,18 @@ class LibaomBlockDataProvider:
         self._inspect_path = inspect_path
         self._width = width
         self._height = height
-        self._cache: dict[int, BlockInfoSet] = {}
+        # 有界 LRU（v0.5）：此前是无界 dict，内存随**流长度**增长。
+        # 见 models/cache.py 的 block_set_sizeof。
+        self._cache: LruCache[int, BlockInfoSet] = LruCache(
+            max_items=16, max_bytes=384 * 1024 * 1024, sizeof=block_set_sizeof
+        )
         self._ivf_path: Path | None = None
         self._scanned_upto = -1
 
     def get_blocks(self, es, frame_number: int) -> BlockInfoSet:
-        if frame_number in self._cache:
-            return self._cache[frame_number]
+        hit = self._cache.get(frame_number)
+        if hit is not None:
+            return hit
         try:
             self._extract_upto(frame_number)
         except InspectUnavailable as exc:
@@ -247,13 +253,10 @@ class LibaomBlockDataProvider:
                 AvailabilityState.UNAVAILABLE_DECODE_FAILED,
                 f"逐块提取失败：{exc}",
             )
-        return self._cache.get(
+        return self._cache.get(frame_number) or BlockInfoSet.unavailable(
             frame_number,
-            BlockInfoSet.unavailable(
-                frame_number,
-                AvailabilityState.UNAVAILABLE_NOT_LOADED,
-                "该帧未产出逐块数据（可能超出流长度）",
-            ),
+            AvailabilityState.UNAVAILABLE_NOT_LOADED,
+            "该帧未产出逐块数据（可能超出流长度）",
         )
 
     # ------------------------------------------------------------ 内部
@@ -286,14 +289,17 @@ class LibaomBlockDataProvider:
         libaom 无随机访问（只有 --limit）—— 顺序解码是唯一选择，
         故顺带缓存是免费的（反正都解了）。
         """
-        if target <= self._scanned_upto:
+        # ⚠️ 不再用 `_scanned_upto` 短路（v0.5）：缓存有界后，
+        # 扫过的帧仍可能被淘汰 —— 那时必须重扫，否则会把
+        # 「被淘汰」误报成「该帧无数据」。
+        if target in self._cache:
             return
         inspect = find_inspect(self._inspect_path)
         ivf = self._ensure_ivf()
         frames = _run_inspect(inspect, ivf, target + 1)
         for i, raw in enumerate(frames):
             if i not in self._cache:
-                self._cache[i] = self._build(raw, i)
+                self._cache.put(i, self._build(raw, i))
         self._scanned_upto = max(self._scanned_upto, len(frames) - 1)
 
     def _build(self, raw: dict, frame_no: int) -> BlockInfoSet:
