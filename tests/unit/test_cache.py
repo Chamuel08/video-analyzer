@@ -116,3 +116,56 @@ def test_contains():
     assert 2 not in c
     # __contains__ 不应计入命中统计
     assert c.stats.hits == 0
+
+
+# ------------------------------------------- 按分辨率缩放（v0.5）
+
+
+def test_scale_keeps_small_resolution_unchanged():
+    """配置值之和未超总预算时原样返回。"""
+    from video_analyzer.models.cache import scale_for_resolution
+
+    f, b = scale_for_resolution(
+        256 * 1024**2, 256 * 1024**2, width=320, height=240
+    )
+    assert (f, b) == (256 * 1024**2, 256 * 1024**2)
+
+
+def test_scale_caps_total_budget():
+    """超总预算时按配置比例缩放，合计不超上限。"""
+    from video_analyzer.models.cache import TOTAL_CACHE_BUDGET, scale_for_resolution
+
+    f, b = scale_for_resolution(
+        640 * 1024**2, 512 * 1024**2, width=1920, height=1080
+    )
+    assert f + b <= TOTAL_CACHE_BUDGET
+    # 保持配置比例（帧 > 逐块）
+    assert f > b
+
+
+def test_scale_guarantees_minimum_frames():
+    """**不得缩到缓存失能** —— UHD 也要装得下 MIN_CACHED_FRAMES 帧。
+
+    v0.5 期间因常数估错，UHD 一度只能缓存 1 帧，
+    而少于 2 帧「前后帧对比」就失效 —— 那是本工具的核心交互。
+    """
+    from video_analyzer.models.cache import (
+        BLOCK_INFO_BYTES,
+        MIN_CACHED_FRAMES,
+        scale_for_resolution,
+    )
+
+    w, h = 3840, 2160
+    f, b = scale_for_resolution(64 * 1024**2, 64 * 1024**2, width=w, height=h)
+    one_frame = w * h * 3 // 2
+    one_block_set = (w * h // 256) * BLOCK_INFO_BYTES
+    assert f >= one_frame * MIN_CACHED_FRAMES
+    assert b >= one_block_set * MIN_CACHED_FRAMES
+
+
+def test_scale_without_dimensions_returns_config():
+    """尺寸未知时不猜（章程 I.1）。"""
+    from video_analyzer.models.cache import scale_for_resolution
+
+    assert scale_for_resolution(1, 2, width=None, height=None) == (1, 2)
+    assert scale_for_resolution(1, 2, width=1920, height=None) == (1, 2)

@@ -16,7 +16,8 @@
 | v0.2 | [`002-hevc-analysis`](002-hevc-analysis/) | HEVC/H.265：CTU 四叉树、SAO、参数集三级；libde265 逐块 | **已完成** |
 | v0.3 | [`003-av1-analysis`](003-av1-analysis/) | AV1：OBU 语法、superblock、CDEF/LR/Film Grain；libaom inspect 逐块 | **P0–P6 全部完成** |
 | v0.4 | [`004-vvc-analysis`](004-vvc-analysis/) | VVC/H.266：QTMT 划分、ALF/LMCS/MIP/Affine；VTM VTMBMS 逐块 | ✅ P0–P8 完成 |
-| v0.5 | `005-large-stream-memory` | 大流内存治理：逐块缓存下沉到统一 LRU、按帧取数、UHD 长流可用 | Planned |
+| v0.5 | [`005-large-stream-memory`](005-large-stream-memory/) | 大流内存治理：逐块缓存有界化、上限按分辨率自适应、判据改为持有量 | ✅ 已完成 |
+| v0.6 | [`006-block-array-storage`](006-block-array-storage/) | 逐块数据改 numpy 结构化数组：原型实测内存降到 1%（113 倍），根治碎片 | Planned |
 
 ### v0.5 范围：大流内存治理
 

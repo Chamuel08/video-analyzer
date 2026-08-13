@@ -144,6 +144,75 @@ pydantic 的每个实例带一个 `__dict__`（464 B）和一个
 """
 
 
+TOTAL_CACHE_BUDGET = 1024 * 1024 * 1024
+"""两层缓存（像素 + 逐块）的合计上限。
+
+**上限必须按分辨率缩放**，固定值对 UHD 不成立（v0.5 实测）：
+逐块 512MB + 像素 640MB 的固定配置下，1080p 只用到 606MB，
+而 UHD 达 1140MB —— UHD 的单帧就 102MB（逐块）+ 12MB（像素），
+「最坏情形不会发生」这个假设对 1080p 成立、对 UHD 不成立。
+
+1GB 的取法：SC-009 的 2GB 减去索引与解析的常驻
+（UHD 3000 帧实测约 440MB）再留余量。
+"""
+
+MIN_CACHED_FRAMES = 3
+"""每层缓存至少要装下的帧数。
+
+低于 2 帧「前后帧对比」就失效，而那是本工具的核心交互；
+取 3 留一帧余量。这条**优先于** `TOTAL_CACHE_BUDGET` ——
+宁可超预算也不能让缓存失能（v0.5 期间因常数估错，
+UHD 一度只能缓存 1 帧，等于缓存白设）。
+"""
+
+
+def scale_for_resolution(
+    frame_bytes: int,
+    block_bytes: int,
+    *,
+    width: int | None,
+    height: int | None,
+) -> tuple[int, int]:
+    """把两层缓存的字节上限按分辨率缩放，使合计不超总预算。
+
+    :returns: (帧缓存上限, 逐块缓存上限)
+
+    尺寸未知时按配置原值返回 —— 不猜（章程 I.1）。
+
+    缩放只在「配置值之和超总预算」时生效，且按两者的**配置比例**
+    分配，保持用户在 config.toml 里表达的偏好。
+    最后用 `MIN_CACHED_FRAMES` 兜底，避免缩到缓存失能。
+    """
+    if not width or not height:
+        return frame_bytes, block_bytes
+
+    total = frame_bytes + block_bytes
+    if total > TOTAL_CACHE_BUDGET:
+        ratio = TOTAL_CACHE_BUDGET / total
+        frame_bytes = int(frame_bytes * ratio)
+        block_bytes = int(block_bytes * ratio)
+
+    # 兜底：至少装得下 MIN_CACHED_FRAMES 帧。
+    # **在缩放之外也要查** —— 用户可能把配置值设得比一帧还小，
+    # 那时不走缩放分支但仍会导致缓存失能。
+    pixels = width * height
+    one_frame = pixels * 3 // 2  # yuv420p
+    one_block_set = _estimate_block_set_bytes(pixels)
+    return (
+        max(frame_bytes, one_frame * MIN_CACHED_FRAMES),
+        max(block_bytes, one_block_set * MIN_CACHED_FRAMES),
+    )
+
+
+def _estimate_block_set_bytes(pixels: int) -> int:
+    """按像素数估一帧逐块数据的字节数。
+
+    以 H.264 的 16x16 宏块为基准 —— 它的块数最多，故估值偏保守。
+    VVC 的 CU 更大、块数更少，实际占用低于此。
+    """
+    return (pixels // 256) * BLOCK_INFO_BYTES
+
+
 def block_set_sizeof(blocks) -> int:
     """``BlockInfoSet`` 的字节数估算。
 

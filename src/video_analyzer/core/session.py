@@ -15,6 +15,7 @@ from video_analyzer.adapters.ffmpeg.runner import CancelToken
 from video_analyzer.models.cache import (
     LruCache,
     block_set_sizeof,
+    scale_for_resolution,
     numpy_frame_sizeof,
 )
 from video_analyzer.core.config import Config
@@ -48,16 +49,23 @@ class AnalysisSession:
     _block_cache: LruCache[int, BlockInfoSet] = field(init=False, repr=False)
 
     def __post_init__(self) -> None:
+        # 上限按分辨率缩放 —— 固定上限对 UHD 不成立（见 scale_for_resolution）
+        frame_bytes, block_bytes = scale_for_resolution(
+            self.config.cache.max_frame_bytes,
+            self.config.cache.max_block_bytes,
+            width=self.track.width,
+            height=self.track.height,
+        )
         self._frame_cache = LruCache(
             max_items=self.config.cache.max_frames,
-            max_bytes=self.config.cache.max_frame_bytes,
+            max_bytes=frame_bytes,
             sizeof=numpy_frame_sizeof,
         )
         # 字节上限与 sizeof 是 v0.5 的核心修复 —— 此前只限项数，
-        # 而逐块数据比像素还大（1080p 24.4MB vs 11.4MB），96 项 = 2.3GB
+        # 而逐块数据比像素还大（1080p 26MB vs 11.4MB），96 项能涨到 2.5GB
         self._block_cache = LruCache(
             max_items=self.config.cache.max_block_sets,
-            max_bytes=self.config.cache.max_block_bytes,
+            max_bytes=block_bytes,
             sizeof=block_set_sizeof,
         )
 
