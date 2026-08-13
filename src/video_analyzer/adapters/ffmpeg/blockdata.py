@@ -237,14 +237,44 @@ class FfmpegBlockDataProvider:
             container.close()
 
 
+_SIDE_DATA_KEYS = ("MOTION_VECTORS", "VIDEO_ENC_PARAMS")
+"""要取的 side data 键。按键取而非遍历 —— 少绕一层，与泄漏无关。"""
+
+
 def _extract(frame) -> _FrameBlocks:
+    """从帧的 side data 取 MV 与逐块 QP。
+
+    ⚠️ **PyAV 15.1.0 的 `frame.side_data` 属性本身会漏原生内存**
+    （v0.6 实测，每帧约 3.7MB）。独立进程各测一次，解 240 帧：
+
+    | 做法 | RSS 增量 |
+    |---|---|
+    | 开 `export_mvs` 但完全不碰 `side_data` | +38 MB |
+    | **只访问 `f.side_data` 属性**（连 get 都不做） | **+883 MB** |
+    | 访问 + `get()` + `bytes()` | +883 MB |
+
+    即**与怎么读无关，访问那个属性就漏**。我们能做的只有
+    「每帧最多访问一次」—— 本函数已是如此（`container` 只取一次）。
+
+    ⚠️ 量这个数时**必须每个变体开独立进程**：同一进程内连测多个变体，
+    先跑的会把内存留给后跑的复用，得出「换个取法就不漏」的假象
+    （v0.6 排查中我据此误判过一次，`get()` 一度看似只漏 1MB）。
+
+    **这条泄漏一直存在，不是 v0.6 引入的**，且它解释了 v0.5 的谜团：
+    当时把 RSS 涨归成「macOS 分配器碎片」，判据是「重访旧帧不涨」——
+    而本泄漏只在**解新帧**时发生，那个判据恰好区分不开两者。
+    故 v0.5「RSS 量不出有界性」的结论建立在错误证据上，需连带修正。
+    """
     out = _FrameBlocks()
-    for sd in frame.side_data:
-        name = str(sd.type).upper()
+    container = frame.side_data  # 每帧只访问一次 —— 见上方说明
+    for key in _SIDE_DATA_KEYS:
+        sd = container.get(key)
+        if sd is None:
+            continue
         raw = bytes(sd)
-        if "MOTION_VECTORS" in name:
+        if key == "MOTION_VECTORS":
             out.mvs = np.frombuffer(raw, dtype=MV_DTYPE)
-        elif "ENC_PARAMS" in name:
+        else:
             out.qp_base, out.blocks = _parse_enc_params(raw)
     if out.blocks is not None and len(out.blocks):
         xs = out.blocks["src_x"]

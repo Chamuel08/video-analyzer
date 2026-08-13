@@ -214,12 +214,21 @@ def _estimate_block_set_bytes(pixels: int) -> int:
 
 
 def block_set_sizeof(blocks) -> int:
-    """``BlockInfoSet`` 的字节数估算。
+    """``BlockInfoSet`` 的字节数。
 
     **v0.5 的核心修复**：此前 `_block_cache` 的 `sizeof` 是返回 0 的
     lambda 且 `max_bytes=None`，故 96 项无论多大都不淘汰 ——
-    实测 1080p 浏览 150 帧后该缓存独占 2.1GB（清空即释放），
-    是超 SC-009 的主因。
+    实测 1080p 浏览 150 帧后该缓存独占 2.1GB（清空即释放）。
+
+    **v0.6 起优先用数组的精确 `nbytes`**（30 字节/块），
+    不再依赖 `BLOCK_INFO_BYTES` 那个估算常数 ——
+    它在 v0.5 期间用错方法量了三次。旁路的变长字段
+    （MV / extra / GPM）仍是 Python 对象，故按常数补算一份。
     """
-    n = len(getattr(blocks, "blocks", ()) or ())
+    seq = getattr(blocks, "blocks", ()) or ()
+    n = len(seq)
+    array = getattr(seq, "array", None)
+    if array is not None:
+        # 主数组精确 + 变长旁路估算（后者只有真正拥有的块才有条目）
+        return array.nbytes + array.extra_bytes()
     return n * BLOCK_INFO_BYTES

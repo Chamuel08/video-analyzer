@@ -13,9 +13,10 @@
 
 from __future__ import annotations
 
-from typing import Literal, Union
+from collections.abc import Sequence
+from typing import Annotated, Literal, Union
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, BeforeValidator, Field
 
 from video_analyzer.models.enums import (
     AvailabilityState,
@@ -178,6 +179,91 @@ class BlockInfo(BaseModel):
         return self.x <= px < self.x + self.width and self.y <= py < self.y + self.height
 
 
+class BlockSequence(Sequence):
+    """`BlockInfo` 的序列视图，底层是 `BlockArray`（v0.6）。
+
+    实现 `Sequence` 协议使消费方零改动：`for b in blocks`、
+    `blocks[i]`、`len(blocks)`、切片都照常。
+
+    **每次索引都新构造一个 `BlockInfo`** —— 这是有意的：
+    v0.5 实测「瞬时对象不产生碎片，只有被长期持有的才会」
+    （反复造/弃同样对象时 RSS 稳定不涨）。故视图用完即弃，
+    真正的存储是那个 30 字节/块的数组。
+    """
+
+    __slots__ = ("_array",)
+
+    def __init__(self, array) -> None:
+        self._array = array
+
+    def __len__(self) -> int:
+        return len(self._array)
+
+    def __getitem__(self, index):
+        if isinstance(index, slice):
+            return tuple(
+                self._array.view(i) for i in range(*index.indices(len(self)))
+            )
+        if index < 0:
+            index += len(self)
+        if not 0 <= index < len(self):
+            raise IndexError(index)
+        return self._array.view(index)
+
+    @property
+    def array(self):
+        """底层数组 —— 供热路径按列批量取用（见 `BlockArray.column`）。"""
+        return self._array
+
+    @classmethod
+    def __get_pydantic_core_schema__(cls, _source, _handler):
+        """告诉 pydantic 如何校验本类型。
+
+        用 `is_instance_of` 而非 `arbitrary_types_allowed=True` ——
+        后者是模型级开关，会让**该模型的全部字段**放弃校验。
+        这里只给这一个类型开口子。
+
+        `_coerce_blocks` 已由 `BeforeValidator` 在此之前跑过，
+        故到这一步值必定已是 `BlockSequence`。
+        """
+        from pydantic_core import core_schema
+
+        return core_schema.is_instance_schema(cls)
+
+    def __eq__(self, other) -> bool:
+        # 与 tuple 可比 —— 既有测试大量用 `blocks == (...)` 与 `blocks == ()`
+        if isinstance(other, BlockSequence):
+            return len(self) == len(other) and all(
+                a == b for a, b in zip(self, other)
+            )
+        if isinstance(other, (tuple, list)):
+            return len(self) == len(other) and all(
+                a == b for a, b in zip(self, other)
+            )
+        return NotImplemented
+
+    def __repr__(self) -> str:
+        return f"BlockSequence({len(self)} blocks)"
+
+
+def _coerce_blocks(value) -> BlockSequence:
+    """把 `tuple[BlockInfo, ...]` 转存进 `BlockArray`。
+
+    adapter 仍产出 `BlockInfo` 元组 —— 转存在此发生，
+    故四个 adapter 的构造代码不用改（SC-602）。
+    """
+    from video_analyzer.models.block_array import BlockArray
+
+    if isinstance(value, BlockSequence):
+        return value
+    items = tuple(value)
+    array = BlockArray(len(items))
+    for i, block in enumerate(items):
+        array.set_block(i, block)
+    # finish() 把累积的 MV 压成数组并建偏移索引 —— 不调用则 MV 取不到
+    return BlockSequence(array.finish())
+
+
 class BlockInfoSet(BaseModel):
     """一帧的全部逐块信息。
 
@@ -194,8 +280,22 @@ class BlockInfoSet(BaseModel):
     mb_width: int | None = None
     mb_height: int | None = None
     block_size: int = 16
-    blocks: tuple[BlockInfo, ...] = ()
     source: SourceKind = SourceKind.FFMPEG_DECODE
+
+    blocks: Annotated[
+        BlockSequence,
+        BeforeValidator(_coerce_blocks),
+    ] = ()
+    """逐块信息。
+
+    **对外是序列，内部可能是数组**（v0.6）：传入 `tuple[BlockInfo, ...]`
+    时会转存进 `BlockArray`，而 `blocks[i]` 按需构造 `BlockInfo` 视图。
+    消费方看到的行为不变 —— 可迭代、可索引、有 `len()`。
+
+    为什么这样做：pydantic 的 `BlockInfo` 每实例约 2.6KB，
+    1080p 20 帧就 404MB；数组式同样数据 4MB（1/113），
+    且不产生内存碎片（v0.5 实测 RSS 因碎片虚高 15 倍）。
+    """
 
     @classmethod
     def unavailable(
@@ -216,7 +316,7 @@ class BlockInfoSet(BaseModel):
 
     def block_at(self, px: int, py: int) -> BlockInfo | None:
         """按像素坐标反查宏块（FR-030 的命中测试，非 item 命中）。"""
-        if not self.ok:
+        if not self.ok or not len(self.blocks):
             return None
         if self.mb_width and self.block_size:
             idx = (py // self.block_size) * self.mb_width + (px // self.block_size)
@@ -224,10 +324,10 @@ class BlockInfoSet(BaseModel):
                 candidate = self.blocks[idx]
                 if candidate.contains(px, py):
                     return candidate
-        for b in self.blocks:
-            if b.contains(px, py):
-                return b
-        return None
+        # 退化为全扫时走**向量化**路径 —— 这是 GUI 每次鼠标移动都调的热路径，
+        # 逐块构造视图再比较会在 8160 块的帧上产生 8160 个临时对象。
+        found = self.blocks.array.index_at(px, py)
+        return self.blocks[found] if found is not None else None
 
 
 # ------------------------------------------------------------ 叠加图元
