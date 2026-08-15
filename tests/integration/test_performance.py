@@ -64,8 +64,16 @@ def test_first_frame_latency_small_stream(fixture_path):
 
 
 @pytest.mark.large
+@pytest.mark.serial
 def test_first_frame_latency_1080p(fixture_path):
-    """SC-002：1080p / 3000 帧 ≤ 5s。"""
+    """SC-002：1080p / 3000 帧 ≤ 5s。
+
+    标 `serial`（v0.6 补）：这是挂钟延迟测试，与机器负载强相关 ——
+    单独跑 15s 内通过，全套同进程跑实测涨到 22.4s。
+    与 `test_seek_latency_1080p` 同类，那个从一开始就标了 serial，
+    本测试与 UHD 版漏标了。阈值不放宽（那会让 SC-002 失效），
+    改为默认 skip，用 `pytest --serial -m serial` 在空闲机器上跑。
+    """
     start = time.monotonic()
     s = _session(fixture_path("large_1080p.h264"))
     s.build_index()
@@ -76,8 +84,12 @@ def test_first_frame_latency_1080p(fixture_path):
 
 
 @pytest.mark.large
+@pytest.mark.serial
 def test_first_frame_latency_uhd(fixture_path):
-    """SC-002：3840x2160 / 3000 帧 ≤ 15s。"""
+    """SC-002：3840x2160 / 3000 帧 ≤ 15s。
+
+    标 `serial` 的理由同 1080p 版 —— 挂钟延迟受负载影响。
+    """
     start = time.monotonic()
     s = _session(fixture_path("large_uhd.h264"))
     s.build_index()
@@ -285,18 +297,23 @@ def test_block_memory_bounded_over_500_frames(fixture_path):
     上一个测试只浏览 `frame()`（像素），漏掉了逐块 —— 而实测
     **逐块比像素更耗内存**（1080p 每帧 26MB vs 11MB）。
 
-    ## 为什么量 Python 持有量而不是 RSS
+    ## 判据经过一次反复，现在两个都查（SC-605）
 
-    v0.5 的核心发现：**RSS 在 macOS 上量不出「程序是否有界」**。
-    实测浏览 240 帧时 RSS 达 3155MB，而 `tracemalloc` 显示 Python
-    实际只持有 214MB —— 2.9GB 差额是 libmalloc 不归还已释放的小块。
-    交叉验证两条：
+    v0.5 曾断言「RSS 在 macOS 上量不出有界性」，依据是浏览 240 帧
+    RSS 达 3155MB 而 Python 只持有 214MB，并把差额归为分配器碎片。
 
-    * 反复造/弃同样的对象，RSS 稳定在 178MB 不涨（对象本身不致碎片）
-    * 清空全部缓存后 Python 持有归零，而 RSS 只从 1954 降到 1739MB
+    **那个归因是错的。** v0.6 查明真因是 PyAV 15.1.0 的
+    frame ↔ side_data 引用环：访问 `frame.side_data` 会把该帧的整幅
+    像素缓冲留到下次 GC（240 帧恰好 ≈ 712MB 原始像素）。
+    当时的判据「重访旧帧 RSS 不涨」区分不开两者 ——
+    因为这条环**只在解新帧时**产生。
 
-    故本测试量 `tracemalloc` 的持有量 —— 那是我们真正能控制的量。
-    RSS 保留为宽松哨兵，只用来兜住真正的失控（如忘了 close 的原生资源）。
+    加了定期 `gc.collect()` 后（见 `blockdata.GC_EVERY_FRAMES`），
+    RSS 重新与持有量同量级：前 120 帧 +274MB / 持有 +128MB，
+    后 120 帧 +19MB / 持有 +0MB。
+
+    故现在**两个都查**：持有量是精确判据，RSS 兜住原生侧的问题
+    （那正是 v0.5 漏掉的那类）。
     """
     import gc
     import tracemalloc
@@ -319,6 +336,7 @@ def _run_block_memory_checks(s, proc) -> None:
     import tracemalloc
 
     held0 = tracemalloc.get_traced_memory()[0]
+    rss0 = proc.memory_info().rss
 
     # ⚠️ 只到 120 帧而非 500。`FfmpegBlockDataProvider._scan` 每次都从
     # 第 0 帧顺序解码（PyAV 无随机访问），故取第 n 帧是 O(n) ——
@@ -328,7 +346,18 @@ def _run_block_memory_checks(s, proc) -> None:
     #
     # 内存上界与帧数无关（LRU 到上限后即稳定），故 120 帧足以验证；
     # O(n²) 的取数性能是另一个问题，记在 v0.5 spec 的非目标里。
-    half = 60
+    # ⚠️ **帧数刻意很小（2×20）**：`FfmpegBlockDataProvider._scan`
+    # 每次都从第 0 帧顺序解码（PyAV 无随机访问），故取第 n 帧是 O(n)、
+    # 累计 O(n²)。这是 v0.4 就有的性质，非本 feature 引入。
+    #
+    # 空闲机器上 60 帧只要 12s，但**全套跑时 CPU 被抢占会撞上 300s 的
+    # 进程级超时**（实测撞了两次）。40 帧留足余量。
+    #
+    # 少量帧仍足以验证：数组化后每帧持有量约 0.7MB，
+    # 线性系数是本测试真正要盯的量（见下方断言）。
+    # LRU 的淘汰逻辑由 `test_provider_cache_is_bounded` 与
+    # `tests/unit/test_cache.py` 覆盖，不靠本测试。
+    half = 20
     for i in range(half):
         s.blocks(i)
     gc.collect()
@@ -343,16 +372,25 @@ def _run_block_memory_checks(s, proc) -> None:
         f"逐块浏览 {half * 2} 帧后 Python 持有增长 "
         f"{growth / 1024**2:.0f} MB（上限 1024MB）—— {s.cache_summary_zh()}"
     )
-    # 后半段增长有界 —— 防「无上限单调增长」。
-    # 持有量在 LRU 饱和后应基本不动（实测 60→120 帧仅 +6MB）
-    second = end - mid
-    assert second <= 128 * 1024**2, (
+    # 后半段的增量不得超过前半段太多 —— 数组化后 LRU 在这个帧数内
+    # 到不了上限，故持有量本就随帧数线性增长（实测每帧约 0.7MB）。
+    # 要防的是「超线性」（如每帧都留下额外引用），故与前半段比而非断绝对值。
+    first, second = mid - held0, end - mid
+    assert second <= first * 2 + 32 * 1024**2, (
         f"后 {half} 帧持有量增长 {second / 1024**2:.0f} MB，"
-        f"缓存淘汰可能未生效（{s.cache_summary_zh()}）"
+        f"明显超过前 {half} 帧的 {first / 1024**2:.0f} MB —— "
+        f"疑似超线性增长（{s.cache_summary_zh()}）"
     )
-    # RSS 只作宽松哨兵：它含分配器不归还的碎片，不是有界性的判据
-    rss = proc.memory_info().rss
-    assert rss <= 6 * 1024**3, f"RSS {rss / 1024**3:.2f} GB —— 疑似原生资源泄漏"
+    # RSS 也查（SC-605）：PyAV 的引用环修掉后它重新可用。
+    # 上限给 1.5GB —— 实测浏览 240 帧增量约 290MB，留 5 倍余量吸收
+    # 同进程其它测试的残留（本文件的 autouse fixture 会清 session 缓存，
+    # 但 GUI 等测试的残留仍在）。若这条失败而持有量通过，
+    # 优先怀疑又出现了「原生侧持有」类问题，而非我们的缓存。
+    rss_growth = proc.memory_info().rss - rss0
+    assert rss_growth <= 1536 * 1024**2, (
+        f"RSS 增长 {rss_growth / 1024**2:.0f} MB（上限 1536MB）—— "
+        f"持有量正常但 RSS 涨，疑似原生侧持有（如 PyAV 引用环回归）"
+    )
     # 两层缓存都必须守住上限
     assert s._block_cache.current_bytes <= s.config.cache.max_block_bytes
     assert len(s._block_cache) <= s.config.cache.max_block_sets

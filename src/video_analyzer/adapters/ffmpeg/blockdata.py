@@ -19,6 +19,7 @@
 
 from __future__ import annotations
 
+import gc
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -231,39 +232,61 @@ class FfmpegBlockDataProvider:
                     continue
                 self._cache.put(i, _extract(frame))
                 self._scanned_upto = max(self._scanned_upto, i)
+                # 定期 gc：打破 PyAV 的 frame↔side_data 引用环
+                # （见 GC_EVERY_FRAMES）。放在 break 之前 ——
+                # 提前退出的扫描同样需要回收。
+                if (i + 1) % GC_EVERY_FRAMES == 0:
+                    gc.collect()
                 if i >= upto:
                     break
         finally:
             container.close()
+            gc.collect()
 
 
 _SIDE_DATA_KEYS = ("MOTION_VECTORS", "VIDEO_ENC_PARAMS")
 """要取的 side data 键。按键取而非遍历 —— 少绕一层，与泄漏无关。"""
 
+GC_EVERY_FRAMES = 8
+"""每解多少帧强制一次 `gc.collect()`。
+
+⚠️ **不是随手加的兜底，是 PyAV 15.1.0 的一个引用环的必要解药。**
+
+`av/sidedata/sidedata.pyx` 里 `SideData.__init__` 执行
+`self.frame = frame`，而 `Frame` 又持有 `_SideDataContainer`
+（后者持有全部 `SideData`）—— 构成 frame ↔ side_data 引用环。
+**环只能由 GC 回收，引用计数归零不了**，故每个访问过 `side_data`
+的帧都会把自己的整幅像素缓冲留到下次 GC。
+
+实测（1080p 解 240 帧，独立进程）：
+
+| gc 间隔 | RSS 增量 | 耗时 |
+|---|---|---|
+| 不 gc | **+744 MB**（≈240 帧原始像素 712MB） | 0.7s |
+| 每 8 帧 | **+48 MB** | 0.7s |
+| 每 16 帧 | +72 MB | 0.7s |
+| 每 64 帧 | +217 MB | 0.7s |
+
+选 8：收益最大且**耗时完全不变**（0.7s，gc 的开销被解码掩盖）。
+
+判定它是环而非真泄漏的依据：`gc.collect()` 能回收。
+真泄漏（原生内存未 free）是 GC 碰不到的。
+"""
+
 
 def _extract(frame) -> _FrameBlocks:
     """从帧的 side data 取 MV 与逐块 QP。
 
-    ⚠️ **PyAV 15.1.0 的 `frame.side_data` 属性本身会漏原生内存**
-    （v0.6 实测，每帧约 3.7MB）。独立进程各测一次，解 240 帧：
+    ⚠️ **访问 `frame.side_data` 会让该帧的整幅像素缓冲留到下次 GC**
+    （PyAV 15.1.0 的 frame ↔ side_data 引用环）——
+    解药是定期 `gc.collect()`，见 `GC_EVERY_FRAMES` 的实测表。
+    与**怎么读**无关（遍历 / 下标 / `get()` 三种取法实测数字相同），
+    只与「有没有访问过」有关，故本函数每帧只取一次 `container`。
 
-    | 做法 | RSS 增量 |
-    |---|---|
-    | 开 `export_mvs` 但完全不碰 `side_data` | +38 MB |
-    | **只访问 `f.side_data` 属性**（连 get 都不做） | **+883 MB** |
-    | 访问 + `get()` + `bytes()` | +883 MB |
-
-    即**与怎么读无关，访问那个属性就漏**。我们能做的只有
-    「每帧最多访问一次」—— 本函数已是如此（`container` 只取一次）。
-
-    ⚠️ 量这个数时**必须每个变体开独立进程**：同一进程内连测多个变体，
+    ⚠️ 量这类数时**必须每个变体开独立进程**：同一进程内连测多个变体，
     先跑的会把内存留给后跑的复用，得出「换个取法就不漏」的假象
-    （v0.6 排查中我据此误判过一次，`get()` 一度看似只漏 1MB）。
-
-    **这条泄漏一直存在，不是 v0.6 引入的**，且它解释了 v0.5 的谜团：
-    当时把 RSS 涨归成「macOS 分配器碎片」，判据是「重访旧帧不涨」——
-    而本泄漏只在**解新帧**时发生，那个判据恰好区分不开两者。
-    故 v0.5「RSS 量不出有界性」的结论建立在错误证据上，需连带修正。
+    （v0.6 排查中我据此误判过一次，`get()` 一度看似只漏 1MB，
+    真值与遍历相同）。
     """
     out = _FrameBlocks()
     container = frame.side_data  # 每帧只访问一次 —— 见上方说明
