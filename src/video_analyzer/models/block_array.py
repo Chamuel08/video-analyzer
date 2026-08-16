@@ -24,12 +24,18 @@
 于是消费方（`overlay_builder` / `export/` / GUI）**零改动**：
 它们拿到的仍是「有 `.x`/`.y`/`.qp` 的东西」。
 
-## 变长字段走旁路
+## 变长字段分三类处理
 
-`motion_vectors`（0–2 个）、`extra`（VVC 十几项）、
-`geo_partitions`、`affine_mvs` 长度不定，塞不进定长数组。
-它们存在旁路 dict 里，**只为真正拥有它们的块保留条目** ——
-帧内块没有 MV、非 GPM 块没有多边形，故旁路通常远小于块数。
+| 字段 | 存法 | 依据 |
+|---|---|---|
+| `motion_vectors` | **数组 + CSR 偏移索引** | 1.8 个/块，占第一步后内存的 98% |
+| `extra` | **按项名分列的数组** | VVC 2.7 个/块，占该帧内存的 100% |
+| `geo_partitions` / `affine_mvs` / `partitions` | 旁路 dict（对象） | 只 5.5% 的块有，且结构复杂 |
+
+前两类必须搬 —— 不搬拿不到收益（实测数字见各自的 dtype 说明）。
+第三类不搬的理由见 `VARLEN_ITEM_BYTES`。
+
+实测每块内存：H.264 **161 B**、VVC **770 B**（改造前 2595 / 18260 B）。
 """
 
 from __future__ import annotations
@@ -75,13 +81,23 @@ BLOCK_DTYPE = np.dtype(
 _SKIP_NULL = -1
 
 VARLEN_ITEM_BYTES = 900
-"""旁路里单个变长项（`MotionVector` / `ExtraStat` / …）的内存估算。
+"""旁路里单个变长项（`BlockPartition` / `GeoPartition` / `AffineMotion`）
+的内存估算。
 
-这些仍是 pydantic 对象。实测 `MotionVector` 每个约 850 B
+这三类仍是 pydantic 对象，每个约 850 B
 （`__dict__` 464 + `fields_set` 216 + 字段值），取 900 略偏保守。
 
-⚠️ **这是 v0.6 第一步的遗留** —— 变长字段进数组是第二步。
-届时本常数与 `extra_bytes()` 一并删除。
+**为什么它们不进数组**（v0.6 实测后的决定）：
+
+* `geo_partitions` / `affine_mvs` 只有 VVC 的 **5.5% 的块**有
+  （实测 935 块里 51 个对象），且结构复杂（多边形是 3–5 个变长角点、
+  仿射是 2–3 个控制点）。搬进数组要再加一层偏移索引，
+  而收益是那 5.5% —— 不划算。
+* `partitions`（H.264 的宏块分区）实测四个 adapter 都不产出，
+  恒为空。为空字段设计存储是浪费。
+
+排除 import 开销后实测 GPM 路径每块 1517 B，可接受。
+若将来某标准让这三项变成主体，再按 `extra` 的「按名分列」套路搬。
 """
 
 
