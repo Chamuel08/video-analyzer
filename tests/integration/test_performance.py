@@ -346,18 +346,18 @@ def _run_block_memory_checks(s, proc) -> None:
     #
     # 内存上界与帧数无关（LRU 到上限后即稳定），故 120 帧足以验证；
     # O(n²) 的取数性能是另一个问题，记在 v0.5 spec 的非目标里。
-    # ⚠️ **帧数刻意很小（2×20）**：`FfmpegBlockDataProvider._scan`
-    # 每次都从第 0 帧顺序解码（PyAV 无随机访问），故取第 n 帧是 O(n)、
-    # 累计 O(n²)。这是 v0.4 就有的性质，非本 feature 引入。
+    # 2×40 = 80 帧。帧数由**tracemalloc 的开销**决定，不是解码：
+    # 它跟踪每次分配，实测让逐块取数慢 6.5 倍（60 帧 6s → 39s）。
+    # 80 帧约 55s，对 300s 的进程超时有 5 倍余量。
     #
-    # 空闲机器上 60 帧只要 12s，但**全套跑时 CPU 被抢占会撞上 300s 的
-    # 进程级超时**（实测撞了两次）。40 帧留足余量。
+    # （曾因 `_scan` 的 O(n²) 被迫压到 2×20：那时每次取数都从第 0 帧
+    # 重解，60 帧要 12s 且全套跑撞超时。v0.6 把解码器改为跨调用常驻后
+    # 变成 O(N)、每 60 帧恒约 6s —— 瓶颈这才换成了 tracemalloc。）
     #
-    # 少量帧仍足以验证：数组化后每帧持有量约 0.7MB，
-    # 线性系数是本测试真正要盯的量（见下方断言）。
-    # LRU 的淘汰逻辑由 `test_provider_cache_is_bounded` 与
-    # `tests/unit/test_cache.py` 覆盖，不靠本测试。
-    half = 20
+    # 80 帧内 LRU 到不了上限（1080p 每帧约 0.7MB），故本测试量的是
+    # **线性系数**；淘汰由 `test_provider_cache_is_bounded` 与
+    # `tests/unit/test_cache.py` 覆盖。
+    half = 40
     for i in range(half):
         s.blocks(i)
     gc.collect()

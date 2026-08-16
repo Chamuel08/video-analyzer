@@ -436,3 +436,11 @@ class AnalysisSession:
     def clear_caches(self) -> None:
         self._frame_cache.clear()
         self._block_cache.clear()
+        # provider 的二级缓存与常驻解码器也要放 —— 否则 session 清了
+        # 缓存而 provider 仍握着文件句柄与解码器状态（v0.6）。
+        # 按能力调用：只有需要常驻解码器的 provider 才有 close()。
+        provider = self._blocks_provider
+        for name in ("clear_caches", "close"):
+            fn = getattr(provider, name, None)
+            if fn is not None:
+                fn()

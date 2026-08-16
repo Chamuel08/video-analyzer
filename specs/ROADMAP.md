@@ -17,7 +17,7 @@
 | v0.3 | [`003-av1-analysis`](003-av1-analysis/) | AV1：OBU 语法、superblock、CDEF/LR/Film Grain；libaom inspect 逐块 | **P0–P6 全部完成** |
 | v0.4 | [`004-vvc-analysis`](004-vvc-analysis/) | VVC/H.266：QTMT 划分、ALF/LMCS/MIP/Affine；VTM VTMBMS 逐块 | ✅ P0–P8 完成 |
 | v0.5 | [`005-large-stream-memory`](005-large-stream-memory/) | 大流内存治理：逐块缓存有界化、上限按分辨率自适应、判据改为持有量 | ✅ 已完成 |
-| v0.6 | [`006-block-array-storage`](006-block-array-storage/) | 逐块数据改 numpy 结构化数组（404→25MB）；查明并修复 PyAV side_data 引用环 | ✅ 主体完成 |
+| v0.6 | [`006-block-array-storage`](006-block-array-storage/) | 逐块数据改 numpy 结构化数组（404→18MB）；修 PyAV 引用环与 _scan 的 O(n²) | ✅ 已完成 |
 
 ### v0.5 范围：大流内存治理
 
@@ -59,7 +59,7 @@ frame ↔ side_data 引用环，已修（RSS 降到 393MB）。
 ### v0.6 范围：数组式存储与 PyAV 引用环
 
 1. ✅ `BlockInfoSet` 内部改 numpy 结构化数组，`BlockInfo` 变按需视图：
-   1080p 20 帧持有量 **404MB → 25MB**（每块 2595B → 161B）。
+   1080p 20 帧持有量 **404MB → 18MB**（每块 2595B → 116B）。
    消费方零改动（`BlockSequence` 实现 `Sequence` 协议）
 2. ✅ **查明 PyAV 15.1.0 的 frame ↔ side_data 引用环**：
    访问 `frame.side_data` 会把该帧整幅像素缓冲留到下次 GC
@@ -70,8 +70,12 @@ frame ↔ side_data 引用环，已修（RSS 降到 393MB）。
 4. ⏹ GPM / affine / partitions **决定不搬**：前两者只 5.5% 的块有
    且结构复杂，后者四个 adapter 都不产出
 
-⏳ 遗留：`_scan` 的 O(n²) 取数（v0.4 就有）。它已在拖测试 ——
-逐块内存测试的帧数被迫压到 2×20，否则全套跑撞 300s 超时。
+5. ✅ **修掉 `_scan` 的 O(n²)**（v0.4 就有的性质）：解码器改为跨调用常驻，
+   顺序浏览从 O(N²) 变 O(N)。实测每 60 帧由 11/25/40s 变成恒定 5.7s，
+   全套测试 245s → 193s
+6. ✅ **SC-601 达标**：一度 25MB 超阈值，查明差额不在数组而在
+   provider 的原始 side data 缓存 —— 它与上层数组存了同一份数据两遍。
+   压到 8 项后 **18.1MB / 每块 116B**（22 倍），且零时间代价
 
 ## 逐块数据来源（决定各版本工程量）
 

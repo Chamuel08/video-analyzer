@@ -168,12 +168,24 @@ class FfmpegBlockDataProvider:
         # 而非 BlockInfoSet，故单帧远小于其余三个 adapter
         # （实测 1080p 300 帧仅 4MB），但仍随流长度增长，故一并设界。
         # 字节按 numpy 的 nbytes 实算 —— 不必用 block_set_sizeof 的估值。
+        # 上限刻意很小（v0.6）：这一层存的是**原始 side data**，
+        # 而上层的 `BlockInfoSet` 已把同一份数据存成数组 ——
+        # 两层并存等于存两遍（实测 20 帧里 11.4MB 是本层、13.4MB 是数组）。
+        #
+        # 解码器改为常驻后（见 `_scan`），顺序浏览不再回头读旧帧，
+        # 故本层只需要挡住「同一帧被连续问两次」这种紧邻重复。
+        # 实测顺序取 60 帧：上限 256 项 6.2s / 8 项 6.1s —— **零时间代价**，
+        # 省下 31MB。
         self._cache: LruCache[int, _FrameBlocks] = LruCache(
-            max_items=256,
-            max_bytes=64 * 1024 * 1024,
+            max_items=8,
+            max_bytes=16 * 1024 * 1024,
             sizeof=_frame_blocks_sizeof,
         )
         self._scanned_upto = -1
+        # 常驻解码器（v0.6 修 O(n²)）—— 见 `_scan`
+        self._container = None
+        self._frames = None
+        self._next_index = 0
 
     def get_blocks(self, es, frame_number: int) -> BlockInfoSet:
         """取指定帧的逐块信息。不可用时返回 unavailable 而非抛异常。"""
@@ -205,12 +217,8 @@ class FfmpegBlockDataProvider:
         self._scan(upto=frame_number)
         return self._cache.get(frame_number)
 
-    def _scan(self, *, upto: int) -> None:
-        """顺序解码到目标帧，缓存途中所有帧的 side data。
-
-        PyAV 的解码是顺序的，故一次扫描顺便缓存前面的帧 ——
-        与 decode.py 的批量策略一致。
-        """
+    def _open_decoder(self):
+        """打开容器并配好 side data 导出。返回 (container, 解码迭代器)。"""
         try:
             import av
             from av.codec.context import Flags2
@@ -221,27 +229,75 @@ class FfmpegBlockDataProvider:
             ) from exc
 
         container = av.open(str(self._path))
-        try:
-            stream = container.streams.video[0]
-            ctx = stream.codec_context
-            ctx.flags2 |= Flags2.export_mvs
-            ctx.options = {"export_side_data": "venc_params"}
+        stream = container.streams.video[0]
+        ctx = stream.codec_context
+        ctx.flags2 |= Flags2.export_mvs
+        ctx.options = {"export_side_data": "venc_params"}
+        return container, container.decode(stream)
 
-            for i, frame in enumerate(container.decode(stream)):
-                if i in self._cache:
-                    continue
+    def close(self) -> None:
+        """释放常驻的解码器。幂等。
+
+        由 `AnalysisSession.clear_caches()` 调用。也在对象析构时兜底 ——
+        但不能只依赖析构：PyAV 的容器持有文件句柄与解码器状态，
+        长会话里累积多个 provider 会耗尽句柄。
+        """
+        if self._container is not None:
+            try:
+                self._container.close()
+            except Exception:  # noqa: BLE001 — 关闭失败不该向上冒
+                pass
+        self._container = None
+        self._frames = None
+        self._next_index = 0
+
+    def __del__(self) -> None:
+        self.close()
+
+    def _scan(self, *, upto: int) -> None:
+        """顺序解码到目标帧，缓存途中所有帧的 side data。
+
+        **解码器跨调用常驻**（v0.6 修 O(n²)）：PyAV 无随机访问，
+        原实现每次 `_scan` 都 `av.open` 并从第 0 帧重解，
+        故取第 n 帧是 O(n)、顺序浏览 N 帧累计 **O(N²)**——
+        实测 1080p 前 60 帧 11s、再 60 帧 25s，到 500 帧要十几分钟，
+        且让逐块内存测试在全套跑时撞 300s 进程超时。
+
+        改为保留 container 与解码迭代器、只在需要更远的帧时**继续**解码，
+        顺序浏览就变成 O(N) 总量、单帧 O(1) 摊还。
+
+        **往回取（upto < 已解位置）时不重开** —— 那些帧要么在缓存里
+        （命中，不进本函数），要么已被 LRU 淘汰。后者只能重开重解，
+        由 `_restart` 处理；这是有界缓存的固有代价，不是缺陷。
+        """
+        if self._frames is None:
+            self._container, self._frames = self._open_decoder()
+            self._next_index = 0
+
+        # 目标在已解位置之前且不在缓存里 → 被淘汰了，须重开
+        if upto < self._next_index - 1 and upto not in self._cache:
+            self._restart()
+
+        for frame in self._frames:
+            i = self._next_index
+            self._next_index += 1
+            if i not in self._cache:
                 self._cache.put(i, _extract(frame))
-                self._scanned_upto = max(self._scanned_upto, i)
-                # 定期 gc：打破 PyAV 的 frame↔side_data 引用环
-                # （见 GC_EVERY_FRAMES）。放在 break 之前 ——
-                # 提前退出的扫描同样需要回收。
-                if (i + 1) % GC_EVERY_FRAMES == 0:
-                    gc.collect()
-                if i >= upto:
-                    break
-        finally:
-            container.close()
-            gc.collect()
+            self._scanned_upto = max(self._scanned_upto, i)
+            # 定期 gc：打破 PyAV 的 frame↔side_data 引用环
+            # （见 GC_EVERY_FRAMES）
+            if self._next_index % GC_EVERY_FRAMES == 0:
+                gc.collect()
+            if i >= upto:
+                return
+        # 迭代器耗尽：流结束。保留 container 但标记不可再取
+        self._frames = None
+
+    def _restart(self) -> None:
+        """重开解码器（目标帧已被 LRU 淘汰时）。"""
+        self.close()
+        self._container, self._frames = self._open_decoder()
+        self._next_index = 0
 
 
 _SIDE_DATA_KEYS = ("MOTION_VECTORS", "VIDEO_ENC_PARAMS")
