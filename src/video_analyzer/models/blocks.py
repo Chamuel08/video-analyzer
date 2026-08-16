@@ -186,9 +186,12 @@ class BlockSequence(Sequence):
     `blocks[i]`、`len(blocks)`、切片都照常。
 
     **每次索引都新构造一个 `BlockInfo`** —— 这是有意的：
-    v0.5 实测「瞬时对象不产生碎片，只有被长期持有的才会」
-    （反复造/弃同样对象时 RSS 稳定不涨）。故视图用完即弃，
-    真正的存储是那个 30 字节/块的数组。
+    实测「反复造/弃同样对象时 RSS 稳定不涨」，即瞬时的 pydantic
+    对象不会累积。故视图用完即弃，真正的存储是那个 37 字节/块的数组。
+
+    热路径（叠加层构造）**不该走这里** —— 用
+    `array.column(name)` 按列批量取，见 `core/overlay_builder._columns`。
+    UHD 一帧 32400 块时逐块构造视图实测让耗时涨 37%。
     """
 
     __slots__ = ("_array",)
@@ -293,8 +296,7 @@ class BlockInfoSet(BaseModel):
     消费方看到的行为不变 —— 可迭代、可索引、有 `len()`。
 
     为什么这样做：pydantic 的 `BlockInfo` 每实例约 2.6KB，
-    1080p 20 帧就 404MB；数组式同样数据 4MB（1/113），
-    且不产生内存碎片（v0.5 实测 RSS 因碎片虚高 15 倍）。
+    1080p 20 帧就 404MB；数组式同样数据 25MB（1/16，每块 161B）。
     """
 
     @classmethod

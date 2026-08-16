@@ -3,19 +3,23 @@
 ## 为什么
 
 `BlockInfo` 是 pydantic 模型，每实例带 `__dict__`（464 B）与
-`__pydantic_fields_set__`（216 B）。1080p 一帧 8160 块，
-**20 帧就占 404 MB**，且每帧上万个小对象交替分配释放会把
-macOS libmalloc 的空闲块打散 —— v0.5 实测 RSS 涨到 3155 MB
-而 Python 实际只持有 214 MB。
+`__pydantic_fields_set__`（216 B）—— 光容器开销就 752 B。
+1080p 一帧 8160 块，**20 帧就占 404 MB**。
 
-改成结构化数组后同样数据只占 **4 MB（1/113）**、RSS 零增长。
+改成结构化数组后同样数据只占 **25 MB（1/16）**，每块 161 B。
+主数组本身只 37 B/块，其余是仍为对象形态的 `extra` 等变长字段。
 
 ## 关键设计：数组是存储，`BlockInfo` 是按需构造的视图
 
-v0.5 的实测给了这个设计的依据：**瞬时对象不产生碎片**，
-只有被长期持有的才会（反复造/弃同样的对象，RSS 稳定不涨）。
+依据是实测「反复造/弃同样的对象，RSS 稳定在 178MB 不涨」——
+**瞬时的 pydantic 对象不会累积**，只有被长期持有的才占内存。
 故 `BlockInfo` 保留不动，只是不再被缓存持有 ——
 遍历时按需构造、用完即弃。
+
+（v0.5 曾把这个实测读作「瞬时对象不产生碎片」，隐含 RSS 虚高是碎片
+所致 —— 那个归因后来被证伪，真因是 PyAV 的引用环，见
+`adapters/ffmpeg/blockdata.GC_EVERY_FRAMES`。但「瞬时对象不累积」
+这个观察本身成立，本设计的依据没受影响。）
 
 于是消费方（`overlay_builder` / `export/` / GUI）**零改动**：
 它们拿到的仍是「有 `.x`/`.y`/`.qp` 的东西」。
@@ -106,6 +110,26 @@ _MB_TYPES, _MB_TYPE_IDX = _enum_tables(MbType)
 _QP_GRANS, _QP_GRAN_IDX = _enum_tables(QpGranularity)
 _SOURCES, _SOURCE_IDX = _enum_tables(SourceKind)
 
+EXTRA_VALUE_DTYPE = np.dtype([("v0", "<i8"), ("v1", "<i8")])
+"""`ExtraStat.value` 的存储：标量放 v0，向量放 (v0, v1)。
+
+用 i8 而非 i4：`SplitSeries` 的声明范围是 uint64
+（VTMBMS 头部写 `[0, 18446744073709551615]`），i4 会溢出。
+
+**每个 extra 项名一列**（`_extra_values[name]` 是长度 = 块数的数组），
+而非「每块一个 dict」—— 实测 VVC 一帧只有 10 种项名，
+但每块带 2.7 个 `ExtraStat` 对象：498 块 × 10 项 = 4980 个对象、
+占该帧内存的 100%（主数组只 22KB）。
+
+`kind` / `value_range` / `vector_scale` / `source` 这四个字段
+**按项名共享**（同名项的这些元数据恒相同，实测确认），
+故存在 `_extra_meta[name]` 里一份，不随块重复。
+"""
+
+_EXTRA_ABSENT = np.iinfo(np.int64).min
+"""该块没有此 extra 项的哨兵。不能用 0 —— Depth=0 是合法值。"""
+
+
 MV_DTYPE = np.dtype(
     [
         ("block", "<i4"),
@@ -140,7 +164,8 @@ class BlockArray:
 
     __slots__ = (
         "_data", "_mv", "_mv_count", "_mv_index", "_pending_mv",
-        "_partitions", "_extra", "_geo", "_affine",
+        "_partitions", "_geo", "_affine",
+        "_extra_values", "_extra_meta",
     )
 
     def __init__(self, count: int) -> None:
@@ -156,9 +181,12 @@ class BlockArray:
         # 要么结构复杂（extra 是 name→ExtraStat 的字典），
         # 暂留对象形态 —— 实测它们不是内存主体。
         self._partitions: dict[int, tuple] = {}
-        self._extra: dict[int, dict] = {}
         self._geo: dict[int, tuple] = {}
         self._affine: dict[int, tuple] = {}
+        # extra 按**项名分列**存（见 EXTRA_VALUE_DTYPE）：
+        # 值进数组，元数据按名共享一份
+        self._extra_values: dict[str, np.ndarray] = {}
+        self._extra_meta: dict[str, tuple] = {}
 
     def __len__(self) -> int:
         return len(self._data)
@@ -187,7 +215,6 @@ class BlockArray:
         """
         n = (
             sum(len(v) for v in self._partitions.values())
-            + sum(len(v) for v in self._extra.values())
             + sum(len(v) for v in self._geo.values())
             + sum(len(v) for v in self._affine.values())
         )
@@ -233,8 +260,26 @@ class BlockArray:
         # 故条目数通常远小于块数
         if block.partitions:
             self._partitions[i] = block.partitions
-        if block.extra:
-            self._extra[i] = block.extra
+        for name, stat in block.extra.items():
+            col = self._extra_values.get(name)
+            if col is None:
+                # 首次见到该项名：开一列，全填「缺席」哨兵
+                col = np.full(len(self._data), _EXTRA_ABSENT, dtype=EXTRA_VALUE_DTYPE)
+                self._extra_values[name] = col
+                self._extra_meta[name] = (
+                    stat.kind, stat.value_range, stat.vector_scale,
+                    _SOURCE_IDX[stat.source],
+                )
+            value = stat.value
+            if isinstance(value, tuple):
+                col[i] = (int(value[0]), int(value[1]))
+            elif value is not None:
+                col[i]["v0"] = int(value)
+            else:
+                # value=None 但项本身存在（如无法解析的 VTMBMS 值）。
+                # 与「缺席」的区分：缺席是 (ABSENT, ABSENT)，
+                # 本情形是 (ABSENT, 0) —— 见 `extra` 的读取。
+                col[i] = (_EXTRA_ABSENT, 0)
         if block.geo_partitions:
             self._geo[i] = block.geo_partitions
         if block.affine_mvs:
@@ -291,6 +336,45 @@ class BlockArray:
             for r in self._mv[start:stop]
         )
 
+    def extra(self, i: int) -> dict:
+        """构造第 i 块的 `extra` 字典（按需，用完即弃）。
+
+        区分三态（见 `set_block` 的写入）：
+
+        | 存储 | 语义 |
+        |---|---|
+        | `(ABSENT, ABSENT)` | 该块没有此项 → 不进字典 |
+        | `(ABSENT, 0)` | 项存在但 `value=None` |
+        | 其它 | 标量取 v0；`kind` 为 vector 时取 (v0, v1) |
+        """
+        if not self._extra_values:
+            return {}
+
+        from video_analyzer.models.blocks import ExtraStat
+
+        out: dict = {}
+        for name, col in self._extra_values.items():
+            v0 = int(col[i]["v0"])
+            v1 = int(col[i]["v1"])
+            if v0 == _EXTRA_ABSENT and v1 == _EXTRA_ABSENT:
+                continue  # 该块没有此项
+            kind, value_range, vector_scale, source_idx = self._extra_meta[name]
+            if v0 == _EXTRA_ABSENT:
+                value = None
+            elif kind == "vector":
+                value = (v0, v1)
+            else:
+                value = v0
+            out[name] = ExtraStat(
+                name=name,
+                value=value,
+                kind=kind,
+                value_range=value_range,
+                vector_scale=vector_scale,
+                source=_SOURCES[source_idx],
+            )
+        return out
+
     def mv_column(self, name: str) -> np.ndarray:
         """MV 的列视图 —— 供 MV 叠加层批量取用。"""
         if self._mv is None:
@@ -322,7 +406,7 @@ class BlockArray:
             is_skip=None if skip == _SKIP_NULL else bool(skip),
             partitions=self._partitions.get(i, ()),
             motion_vectors=self.motion_vectors(i),
-            extra=self._extra.get(i, {}),
+            extra=self.extra(i),
             source=_SOURCES[int(row["source"])],
             geo_partitions=self._geo.get(i, ()),
             affine_mvs=self._affine.get(i, ()),

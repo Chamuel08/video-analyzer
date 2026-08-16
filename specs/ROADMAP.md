@@ -17,7 +17,7 @@
 | v0.3 | [`003-av1-analysis`](003-av1-analysis/) | AV1：OBU 语法、superblock、CDEF/LR/Film Grain；libaom inspect 逐块 | **P0–P6 全部完成** |
 | v0.4 | [`004-vvc-analysis`](004-vvc-analysis/) | VVC/H.266：QTMT 划分、ALF/LMCS/MIP/Affine；VTM VTMBMS 逐块 | ✅ P0–P8 完成 |
 | v0.5 | [`005-large-stream-memory`](005-large-stream-memory/) | 大流内存治理：逐块缓存有界化、上限按分辨率自适应、判据改为持有量 | ✅ 已完成 |
-| v0.6 | [`006-block-array-storage`](006-block-array-storage/) | 逐块数据改 numpy 结构化数组：原型实测内存降到 1%（113 倍），根治碎片 | Planned |
+| v0.6 | [`006-block-array-storage`](006-block-array-storage/) | 逐块数据改 numpy 结构化数组（404→25MB）；查明并修复 PyAV side_data 引用环 | ✅ 主体完成 |
 
 ### v0.5 范围：大流内存治理
 
@@ -39,19 +39,33 @@ LRU 形同虚设。VTM 的 provider 更有三个这样的字典
 
 修复后同场景降到 891 MB。UHD 浏览 200 帧从 8683 MB 降到 3220 MB。
 
-⚠️ 排查中另有一项**比缺陷本身更重要的发现**：
-**RSS 在 macOS 上量不出「程序是否有界」**。实测浏览 240 帧时
-RSS 达 3155MB，而 `tracemalloc` 显示 Python 实际只持有 214MB ——
-差额是 libmalloc 不归还已释放的小块（每帧上万个小 pydantic 对象
-会把空闲块打散）。故 SC-009 / SC-501 的判据改为 **Python 持有量**。
+⚠️ 排查中观察到 RSS 与 Python 持有量严重脱节（浏览 240 帧
+RSS 3155MB、持有量仅 214MB），当时归因为「macOS libmalloc 不归还
+小块」并据此把判据改为持有量。
+
+**该归因在 v0.6 被证伪** —— 真因是 PyAV 15.1.0 的
+frame ↔ side_data 引用环，已修（RSS 降到 393MB）。
+判据改为持有量这个**决定仍保留**（更精确、且能挡上游 bug），
+但 RSS 已恢复为并行判据。详见 v0.6 的 SC-605。
 
 详见 [v0.5 spec](005-large-stream-memory/spec.md)。已完成：
 
 1. ✅ `_block_cache` 补字节上限 + `block_set_sizeof`（真正的缺陷）
 2. ✅ 四个 adapter 的无界 dict 换成有界 LRU
 3. ✅ 判据改为持有量，新增 SC-501 逐块内存测试
-4. ⏳ 根治碎片（`BlockInfo` 改数组式存储）—— v0.6 候选，
-   规模接近独立 feature，不在 v0.5 内
+4. ✅ 上限按分辨率自适应（`scale_for_resolution`）——
+   固定上限对 UHD 不成立，且带 `MIN_CACHED_FRAMES` 兜底防缓存失能
+
+### v0.6 范围：数组式存储与 PyAV 引用环
+
+1. ✅ `BlockInfoSet` 内部改 numpy 结构化数组，`BlockInfo` 变按需视图：
+   1080p 20 帧持有量 **404MB → 25MB**（每块 2595B → 161B）。
+   消费方零改动（`BlockSequence` 实现 `Sequence` 协议）
+2. ✅ **查明 PyAV 15.1.0 的 frame ↔ side_data 引用环**：
+   访问 `frame.side_data` 会把该帧整幅像素缓冲留到下次 GC
+   （240 帧 ≈ 712MB 原始像素，与实测 744MB 吻合）。
+   修法是每 8 帧一次 `gc.collect()` —— RSS 2897 → 393MB，**零耗时代价**
+3. ⏳ `extra` / GPM / affine 仍是对象形态（实测不是内存主体）
 
 ## 逐块数据来源（决定各版本工程量）
 
