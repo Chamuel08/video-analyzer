@@ -234,6 +234,7 @@ def test_cache_respects_byte_limit(fixture_path):
 
 
 @pytest.mark.large
+@pytest.mark.serial
 def test_memory_bounded_over_500_frames(fixture_path):
     """SC-009：浏览 500 帧的内存增量有界，且后半段增长不失控。
 
@@ -250,9 +251,15 @@ def test_memory_bounded_over_500_frames(fixture_path):
     **本测试仍用 RSS 增量，与逐块那个测试不同** —— 不是遗漏：
     像素帧是少量大块 numpy 数组（1080p 单帧 3MB 连续内存），
     分配器能整块归还，故 RSS 增量在这里仍能反映真实持有量。
-    逐块数据是每帧上万个小 pydantic 对象，那才会把 libmalloc
-    的空闲块打散、让 RSS 严重虚高（见
-    `test_block_memory_bounded_over_500_frames` 的说明）。
+
+    **标 `serial`（v0.6 补）—— 理由与那三个延迟测试不同。**
+    它们标 serial 是因为量挂钟延迟、受 CPU 抢占影响；
+    本测试量的是 RSS，问题是**同进程邻居的内存残留**：
+    本文件的 autouse fixture 只清本文件建的 session，
+    而 GUI、HEVC、VVC 等测试的残留仍在基线里。
+    实测同一次全套跑，本测试时而报「后 250 帧涨 537MB」（缓存明明
+    只 142MB、淘汰 463 次），时而撞 300s 超时；单独跑与整文件跑都稳过。
+    阈值不放宽 —— 那会让 SC-009 失效。
     """
     import psutil
 
@@ -291,6 +298,7 @@ def test_memory_bounded_over_500_frames(fixture_path):
 
 
 @pytest.mark.large
+@pytest.mark.serial
 def test_block_memory_bounded_over_500_frames(fixture_path):
     """SC-501：**逐块**浏览长流的内存有界（v0.5 新增）。
 
@@ -311,6 +319,10 @@ def test_block_memory_bounded_over_500_frames(fixture_path):
     加了定期 `gc.collect()` 后（见 `blockdata.GC_EVERY_FRAMES`），
     RSS 重新与持有量同量级：前 120 帧 +274MB / 持有 +128MB，
     后 120 帧 +19MB / 持有 +0MB。
+
+    **标 `serial`（v0.6 补）**：本测试开 `tracemalloc`，它跟踪每次分配、
+    让取数慢 6.5 倍（60 帧 6s → 39s）。全套跑时 CPU 再被抢占就会撞
+    300s 进程超时（实测撞了三次）。单独跑 68s 稳过。
 
     故现在**两个都查**：持有量是精确判据，RSS 兜住原生侧的问题
     （那正是 v0.5 漏掉的那类）。
