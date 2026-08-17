@@ -12,7 +12,7 @@
 
 | 版本 | Feature 目录 | 范围 | 状态 |
 |---|---|---|---|
-| v0.1 | [`001-avc-core-mvp`](001-avc-core-mvp/) | 核心框架 + H.264/AVC 全链路（语法树/逐帧解码图/逐块叠加/统计/导出） | Draft |
+| v0.1 | [`001-avc-core-mvp`](001-avc-core-mvp/) | 核心框架 + H.264/AVC 全链路（语法树/逐帧解码图/逐块叠加/统计/导出） | ✅ 116/118（[两项缺口](001-avc-core-mvp/tasks.md#完成状态2026-08-17-结账)） |
 | v0.2 | [`002-hevc-analysis`](002-hevc-analysis/) | HEVC/H.265：CTU 四叉树、SAO、参数集三级；libde265 逐块 | **已完成** |
 | v0.3 | [`003-av1-analysis`](003-av1-analysis/) | AV1：OBU 语法、superblock、CDEF/LR/Film Grain；libaom inspect 逐块 | **P0–P6 全部完成** |
 | v0.4 | [`004-vvc-analysis`](004-vvc-analysis/) | VVC/H.266：QTMT 划分、ALF/LMCS/MIP/Affine；VTM VTMBMS 逐块 | ✅ P0–P8 完成 |
@@ -106,6 +106,36 @@ frame ↔ side_data 引用环，已修（RSS 降到 393MB）。
    可查询而非硬编码，利于章程 IV.3 的版本适应
 
 ---
+
+## v0.1 结账（2026-08-17）
+
+v0.1 的 118 个任务此前一个 checkbox 未勾、状态挂在 Draft，
+而 v0.2–v0.6 都已交付 —— 记账滞后而非功能缺失。
+逐项核对代码与测试后：**116 / 118 完成**。
+
+### 两项确实未完成
+
+| 任务 | 内容 | 处置 |
+|---|---|---|
+| T029 | `demux/base.py` 的 `Demuxer` 协议 | **不追补** |
+| T117 | 手工验证 CSV 能在 YUView 加载 | **待验**（本机无 YUView） |
+
+T029 不追补的理由：四种容器已覆盖完，此刻抽协议是为零个新增调用方
+服务。`adapters/` 有协议而 `demux/` 没有确实不对称，但 v0.3 加 IVF、
+v0.4 加 VVC 时直接改函数都没出问题 —— 若将来要加第五种容器形态，
+届时再抽。
+
+T117 的影响：**SC-008 只完成一半。** 「导出 JSON 100% 过 schema」
+有测试；「CSV 能被 YUView 加载并显示叠加」**无任何证据**。
+`test_yuview_csv_ordering.py` 覆盖的是行序契约，那是照 YUView
+解析器的逻辑**推导**实现的，不等于真加载成功过。
+需装 YUView 手工验一次才能勾 —— 在那之前不声称 SC-008 达成。
+
+### 六项曾疑似缺失，实为文件名不一致
+
+tasks.md 点名的六个测试文件名与实际不符（如 T038 写
+`test_multi_track.py`，实际在 `test_demux.py`）。逐一确认覆盖后勾选，
+对应关系记在 [tasks.md](001-avc-core-mvp/tasks.md#完成状态2026-08-17-结账)。
 
 ## v0.2 架构验收实测结果
 
