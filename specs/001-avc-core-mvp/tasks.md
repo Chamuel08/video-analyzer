@@ -262,28 +262,59 @@ v0.3 加 IVF、v0.4 加 VVC 时都直接改函数，没出问题 ——
 是不对称的。**不追补**：四种容器已覆盖完，此刻加协议是为零个新增
 调用方服务；若将来要加第五种容器形态，届时再抽。
 
-**T117**：本机未安装 YUView（已确认 `which yuview`、`/Applications`
-与 `brew search yuview` 均无 —— 它不在 Homebrew 里）。
-**SC-008 因此只完成一半** ——「导出 JSON 100% 过 schema」有测试
-（`tests/contract/`），「CSV 能被 YUView 加载」没有任何证据。
-行序契约由 `test_yuview_csv_ordering.py` 覆盖，但那是按
-[yuview-stats-csv.md](contracts/yuview-stats-csv.md) **照文档推导**
-实现的，不等于真加载成功过 —— 这两者的区别正是本任务存在的意义。
+**T117**：2026-08-17 做了能自动化的部分，**人眼确认那步仍未完成**。
 
-补验步骤（装好 YUView 后约十分钟）：
+### 已完成：按 YUView 的真实解析器源码校验
 
-1. 从 <https://github.com/IENT/YUView/releases> 下载 macOS 版
-2. `va analyze tests/fixtures/basic.h264 --out /tmp/va_out`
-   → 产出 `basic_stats.csv`（逐块统计）与 `basic_analysis.json`。
-   YUView 还需要同名 YUV 才能对齐叠加，用
-   `ffmpeg -i tests/fixtures/basic.h264 -pix_fmt yuv420p /tmp/va_out/basic.yuv` 解一份
-3. YUView 里打开该 YUV，再 *Add Statistics File* 选 CSV
-4. 确认 MBType / QP / MV 三种叠加都能显示且与本工具的画面一致
-5. 结论记回 [quickstart.md](quickstart.md)，然后勾掉本项
+原先的 `test_yuview_csv_ordering.py` 是照
+[yuview-stats-csv.md](contracts/yuview-stats-csv.md)（**我们自己写的
+文档**）推导的。本次改为直接读 YUView v2.14 的
+`YUViewLib/src/statistics/StatisticsFileCSV.cpp`，把它的硬规则
+提成 `tests/contract/test_yuview_csv_parser_rules.py`（5 项，全过）：
 
-⚠️ 若加载失败，**问题很可能在我们的 CSV 而非 YUView** ——
-行序契约是推导来的，`typeID` 编号、POC 用显示序还是解码序、
-矢量 `scaleFactor` 这三处最容易与真实解析器不符。
+| 规则 | 源码行 | 我们的 CSV |
+|---|---|---|
+| 列布局 poc/x/y/w/h/typeID/值 | :275-306 | ✅ 一致 |
+| **列数决定语义**：7=标量、8=向量、10=线段 | :292-303 | ✅ 标量 7 列、MV 8 列，无 9 列 |
+| `seq-specs` 至少 7 列（读 `f[6]` 取帧率） | :480-491 | ✅ 7 列 |
+| `(poc, typeID)` 必须连续 | :124-128 | ✅ 0 处断裂 |
+| 前六列走 `toInt()` | :275-306 | ✅ 全整数 |
+
+**9 列是最危险的形态** —— 它会让 `rowItemList[9]` 越界。已注入该缺陷
+验证测试确实会失败，不是装饰性断言。
+
+顺带查清两个「声明了但零行」的类型是**数据真的不可得**而非导出漏了：
+`RefIdxL0` 因 FFmpeg 的 side data 不含 ref_idx（实测 2297 个 MV 全为
+None），`SliceIdx` 因 `basic.h264` 是单 slice。
+在 `edge_multi_slice.h264` 上 SliceIdx 有 9000 行 —— 已固化为测试。
+
+### 未完成：GUI 里人眼确认叠加显示
+
+**这步无法自动化，故本项不勾。** YUView 是 GUI 应用，
+「叠加显示正确且与本工具一致」只能人看。
+
+环境情况：它不在 Homebrew（formula 与 cask 都没有），
+官方最新版 v2.14（2023-09）的 macOS 包只有 **x86_64**
+（`YUView-Mac12-Monterey.zip`，实测 `file` 确认），
+本机 arm64 需经 Rosetta（已装）。包已能解开、二进制可执行，
+但无头环境下起不了窗口。
+
+补验步骤（约十分钟）：
+
+1. `gh release download v2.14 --repo IENT/YUView --pattern "YUView-Mac12-Monterey.zip"`
+   解压后 `xattr -dr com.apple.quarantine YUView.app`
+2. `va analyze tests/fixtures/basic.h264 --out /tmp/t117`
+   → `basic_stats.csv`；再
+   `ffmpeg -i tests/fixtures/basic.h264 -pix_fmt yuv420p /tmp/t117/basic.yuv`
+3. YUView 打开该 YUV（640x480、yuv420p、25fps），
+   *Add Statistics File* 选同目录的 CSV
+4. 确认 MBType / QP / MVL0 三种叠加都显示，且与 `va` 的 GUI 画面一致
+5. 结论记回 [quickstart.md](quickstart.md)，勾掉本项
+
+**风险面已比原先小很多**：格式层面的不符（会被解析器拒绝或读错列）
+已由上述测试排除；剩下的风险是**语义**层面 ——
+比如 POC 该用显示序还是解码序、`scaleFactor` 与我们的 1/4 像素约定
+是否一致。那两处只有人眼比对才能确认。
 
 ### 六项曾疑似缺失，核对后确认已完成
 
