@@ -15,6 +15,9 @@ from PySide6.QtCore import Qt, QTimer
 from PySide6.QtGui import QAction, QKeySequence
 from PySide6.QtWidgets import (
     QDockWidget,
+    QHBoxLayout,
+    QSlider,
+    QVBoxLayout,
     QFileDialog,
     QLabel,
     QMainWindow,
@@ -28,6 +31,7 @@ from PySide6.QtWidgets import (
 
 from video_analyzer.core.session import AnalysisSession
 from video_analyzer.gui.i18n import labels
+from video_analyzer.gui.playback import PlaybackController
 from video_analyzer.gui.state import ViewState
 from video_analyzer.gui.views.block_detail import BlockDetailPanel
 from video_analyzer.gui.views.issues_panel import IssuesPanel
@@ -54,6 +58,37 @@ class MainWindow(QMainWindow):
         self.state = ViewState()
         self.runner = TaskRunner()
         self._registry = registry
+        self._syncing_seek = False
+        import weakref
+        _wr = weakref.ref(self)
+
+        def _req(n, _w=_wr):
+            w = _w()
+            if w is not None:
+                w.goto_frame(n)
+
+        def _cnt(_w=_wr):
+            w = _w()
+            return w.session.frame_count if (w and w.session) else 0
+
+        def _cur(_w=_wr):
+            w = _w()
+            return w.state.current_frame if w else 0
+
+        def _chg(_w=_wr):
+            w = _w()
+            if w is not None:
+                w._on_playback_state_changed()
+
+        def _slp(sec, cb, _w=_wr):
+            w = _w()
+            if w is not None:
+                w._sleep_then(sec, cb)
+
+        self.playback = PlaybackController(
+            request_frame=_req, frame_count=_cnt, current_frame=_cur,
+            on_state_change=_chg, sleep_then=_slp,
+        )
 
         self._build_central()
         self._build_docks()
@@ -68,7 +103,22 @@ class MainWindow(QMainWindow):
         self.picture.pixel_hovered.connect(self._on_pixel_hovered)
         self.picture.block_clicked.connect(self._on_block_clicked)
         self.picture.scale_changed.connect(self._on_scale_changed)
-        self.setCentralWidget(self.picture)
+        central = QWidget(self)
+        lay = QVBoxLayout(central)
+        lay.setContentsMargins(0,0,0,0)
+        lay.addWidget(self.picture, 1)
+        bar = QWidget(self); row = QHBoxLayout(bar)
+        self.btn_play = QPushButton("▶")
+        self.btn_play.clicked.connect(self.playback.toggle)
+        row.addWidget(self.btn_play)
+        self.seek = QSlider(Qt.Orientation.Horizontal, self)
+        self.seek.setTracking(False)
+        self.seek.sliderMoved.connect(self._on_seek_preview)
+        self.seek.valueChanged.connect(self._on_seek_committed)
+        row.addWidget(self.seek, 1)
+        self.lbl_position = QLabel("—"); row.addWidget(self.lbl_position)
+        lay.addWidget(bar)
+        self.setCentralWidget(central)
 
     def _build_docks(self) -> None:
         # 缩略图条（底部，横向滚动）
@@ -282,6 +332,9 @@ class MainWindow(QMainWindow):
         self.state = ViewState(
             source_path=str(path), track_index=session.track.index
         )
+        self.playback.stop()
+        self.playback.set_fps_from_track(session.track)
+        self._on_playback_state_changed()
         self.setWindowTitle(f"{labels.APP_TITLE} — {path.name}")
         for act in self.export_actions:
             act.setEnabled(True)
@@ -323,6 +376,11 @@ class MainWindow(QMainWindow):
         self.act_display_order.setEnabled(
             all(e.display_order is not None for e in index.entries)
         )
+        self._syncing_seek = True
+        try:
+            self.seek.setMaximum(max(0, self.session.frame_count - 1))
+        finally:
+            self._syncing_seek = False
         self.goto_frame(0)
 
     def _update_stats(self, index) -> None:
@@ -352,6 +410,63 @@ class MainWindow(QMainWindow):
 
     # ------------------------------------------------------------ 导航
 
+    def _sleep_then(self, seconds: float, callback) -> None:
+        """在 worker 线程等待 `seconds`，然后回主线程执行 `callback`。
+
+        播放的节拍源。用 worker 而非 QTimer —— 后者在本环境下会让既有
+        GUI 测试段错误（见 `playback._schedule` 的说明）。
+
+        ⚠️ `Worker` 会给函数传 `cancel=` 关键字参数，故这里**必须收下**
+        （`**_kw`）。不收会抛 TypeError → 走 `failed` 信号而非
+        `finished`，表现为「播放不推进」且毫无报错 —— 实测踩过。
+        """
+        import time as _t
+
+        def _wait(*, cancel=None, **_kw):
+            # 分段睡以便及时响应取消（关窗时 runner 会 cancel）
+            step = 0.02
+            waited = 0.0
+            while waited < seconds:
+                if cancel is not None and cancel.cancelled:
+                    return
+                _t.sleep(min(step, seconds - waited))
+                waited += step
+
+        worker = Worker(_wait)
+        worker.signals.finished.connect(lambda _r: callback())
+        self.runner.submit(worker)
+
+    def _on_playback_state_changed(self) -> None:
+        self.btn_play.setText("⏸" if self.playback.state.playing else "▶")
+        self._update_position_label()
+
+    def _position_text(self, frame_no: int) -> str:
+        total = self.session.frame_count if self.session else 0
+        if total <= 0:
+            return "—"
+        st = self.playback.state
+        fps = f"{st.fps:.4g}fps"
+        if st.fps_is_fallback:
+            # 如实标注这是回退值，不谎称是流的帧率（章程 I.1）
+            fps += "?"
+        actual = st.actual_fps
+        if st.playing and actual is not None and st.keeping_up is False:
+            fps += f" → 实测 {actual:.3g}"
+        return f"第 {frame_no + 1} / {total} 帧　{fps}"
+
+    def _update_position_label(self) -> None:
+        self.lbl_position.setText(self._position_text(self.state.current_frame))
+
+    def _on_seek_preview(self, value: int) -> None:
+        """拖动中只更新标签，不解码 —— 连续解码会让拖动卡死。"""
+        self.lbl_position.setText(self._position_text(value))
+
+    def _on_seek_committed(self, value: int) -> None:
+        if getattr(self, "_syncing_seek", False):
+            return
+        if self.session and value != self.state.current_frame:
+            self.goto_frame(value)
+
     def goto_frame(self, decode_order: int) -> None:
         """跳转到指定帧（解码序号）。解码在后台线程执行。"""
         if self.session is None or self.session.index is None:
@@ -361,6 +476,12 @@ class MainWindow(QMainWindow):
             return
 
         self.state.current_frame = decode_order
+        self._syncing_seek = True
+        try:
+            self.seek.setValue(decode_order)
+        finally:
+            self._syncing_seek = False
+        self._update_position_label()
         self.thumbnails.set_current(decode_order)
         self.stats.set_current(decode_order)
         self._update_frame_label(decode_order)
@@ -376,6 +497,8 @@ class MainWindow(QMainWindow):
     def step_frame(self, delta: int) -> None:
         if self.session is None or self.session.index is None:
             return
+        # 手动步进即接管 —— 否则播放循环会立刻抢走帧，按键像没反应
+        self.playback.pause()
         if self.state.display_order:
             # 按显示顺序步进：先转到显示序，加减后再转回解码序
             index = self.session.require_index()
@@ -401,6 +524,7 @@ class MainWindow(QMainWindow):
         self.lbl_pixel.setText("")
         self._refresh_overlays()
         self._prefetch_blocks(frame.decode_order)
+        self.playback.report_frame_shown()
 
     def _prefetch_blocks(self, frame_no: int) -> None:
         """后台预取逐块数据，供悬停提示使用。
